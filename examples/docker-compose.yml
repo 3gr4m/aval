@@ -1,0 +1,47 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Quick start: Aval + Postgres on one machine.
+#
+#   cp examples/.env.example examples/.env   # then fill it in (see docs/config.md)
+#   docker compose -f examples/docker-compose.yml --env-file examples/.env up --build
+#
+# The PWA is at AVAL_PUBLIC_ORIGIN (http://localhost:8080 by default; passkeys need https
+# everywhere except localhost). Agents call the API on an internal host: here 127.0.0.1, e.g.
+#   curl http://127.0.0.1:8080/v2/requests -H "Authorization: Bearer $AVAL_TOKEN" ...
+services:
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: aval
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      POSTGRES_DB: aval
+    volumes:
+      - aval-db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U aval -d aval"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  aval:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    depends_on:
+      db:
+        condition: service_healthy
+    ports:
+      - "8080:8080"
+    environment:
+      AVAL_DATABASE_URL: postgres://aval:${POSTGRES_PASSWORD}@db:5432/aval
+      AVAL_PUBLIC_ORIGIN: ${AVAL_PUBLIC_ORIGIN:-http://localhost:8080}
+      AVAL_INTERNAL_HOSTS: ${AVAL_INTERNAL_HOSTS:-127.0.0.1}
+      AVAL_RECEIPT_KEY: ${AVAL_RECEIPT_KEY:?set AVAL_RECEIPT_KEY (Ed25519 private JWK)}
+      AVAL_OIDC_ISSUER: ${AVAL_OIDC_ISSUER:?set AVAL_OIDC_ISSUER}
+      AVAL_OIDC_CLIENT_ID: ${AVAL_OIDC_CLIENT_ID:?set AVAL_OIDC_CLIENT_ID}
+      AVAL_ALLOWED_SUBJECTS: ${AVAL_ALLOWED_SUBJECTS:?set AVAL_ALLOWED_SUBJECTS}
+      AVAL_CLIENT_SECRET_AGENT_ONE: ${AVAL_CLIENT_SECRET_AGENT_ONE:?set AVAL_CLIENT_SECRET_AGENT_ONE}
+      AVAL_VAPID_PUBLIC_KEY: ${AVAL_VAPID_PUBLIC_KEY:-}
+      AVAL_VAPID_PRIVATE_KEY: ${AVAL_VAPID_PRIVATE_KEY:-}
+
+volumes:
+  aval-db:

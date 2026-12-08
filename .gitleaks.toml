@@ -1,0 +1,27 @@
+# gitleaks configuration: default rules plus allowlists for deliberate test material.
+title = "aval"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Fixed P-256 test key used only to produce the cross-language watch fixtures, and the public vectors derived from it"
+paths = [
+  '''^test/fixtures\.test\.ts$''',
+  '''^apple/AvalKit/Tests/AvalKitTests/Fixtures/core\.json$''',  # private repo only
+]
+
+[[allowlists]]
+description = "Local build output and dependencies"
+paths = [
+  '''(^|/)node_modules/''',
+  '''^dist/''',
+  '''^\.dev/''',
+  '''^apple/build/''',  # private repo only
+  '''^apple/AvalKit/\.build/''',
+]
+
+[[allowlists]]
+description = "Swift type names (P256.Signing.PrivateKey) are not secrets"
+regexTarget = "match"
+regexes = ['''P256\.Signing\.PrivateKey''']

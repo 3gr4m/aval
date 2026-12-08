@@ -1,0 +1,56 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Sign-in at the instance's OIDC provider (authorization code + PKCE, in the browser), only to
+// authorize device enrollment. Returns to /signin with the code.
+import { b64url } from "../core/b64"
+import { sha256 } from "../core/hash"
+
+interface Pending {
+  state: string
+  verifier: string
+  nonce: string
+  createdAt: number
+}
+
+export async function startLogin(issuer: string, clientId: string): Promise<never> {
+  const doc = await (await fetch(`${issuer}/.well-known/openid-configuration`, { signal: AbortSignal.timeout(10_000) })).json()
+  const p: Pending = {
+    state: b64url(crypto.getRandomValues(new Uint8Array(24))),
+    verifier: b64url(crypto.getRandomValues(new Uint8Array(32))),
+    nonce: b64url(crypto.getRandomValues(new Uint8Array(16))),
+    createdAt: Date.now(),
+  }
+  sessionStorage.setItem("aval.oidc", JSON.stringify({ ...p, token_endpoint: doc.token_endpoint }))
+  const q = new URLSearchParams({
+    client_id: clientId,
+    redirect_uri: `${location.origin}/signin`,
+    response_type: "code",
+    scope: "openid profile",
+    state: p.state,
+    nonce: p.nonce,
+    code_challenge: b64url(await sha256(p.verifier)),
+    code_challenge_method: "S256",
+    prompt: "login",
+  })
+  location.assign(`${doc.authorization_endpoint}?${q}`)
+  return new Promise<never>(() => {})
+}
+
+/** Exchanges the code for the id_token (with this sign-in's nonce, which the server checks). Throws with a readable message if anything does not match. */
+export async function finishLogin(clientId: string): Promise<{ idToken: string; nonce: string }> {
+  const params = new URLSearchParams(location.search)
+  const raw = sessionStorage.getItem("aval.oidc")
+  sessionStorage.removeItem("aval.oidc")
+  if (params.get("error")) throw new Error(`sign-in declined: ${params.get("error")}`)
+  if (!raw) throw new Error("sign-in was not started on this device; try again")
+  const p = JSON.parse(raw) as Pending & { token_endpoint: string }
+  if (params.get("state") !== p.state || Date.now() - p.createdAt > 10 * 60_000) throw new Error("sign-in expired or does not match; try again")
+  const res = await fetch(p.token_endpoint, {
+    method: "POST",
+    headers: { "content-type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ grant_type: "authorization_code", code: params.get("code") ?? "", redirect_uri: `${location.origin}/signin`, client_id: clientId, code_verifier: p.verifier }),
+    signal: AbortSignal.timeout(15_000),
+  })
+  const data = await res.json()
+  if (!res.ok || !data.id_token) throw new Error(`the sign-in provider did not return an id_token (${data.error ?? res.status})`)
+  return { idToken: data.id_token as string, nonce: p.nonce }
+}

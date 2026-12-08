@@ -1,0 +1,211 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Notifications: Web Push/APNs according to the request's `notify` (`now` right away, `later` in the
+// digest), expiry, and delivery of webhooks and callbacks. One replica at a time runs the notification
+// round (advisory lock); webhook delivery tolerates several (SKIP LOCKED).
+import * as webpush from "web-push"
+import type { ApnsEnv, ApnsSender } from "./apns.js"
+import { enqueueCallback } from "./callbacks.js"
+import type { Db } from "./db.js"
+import { logEvent } from "./util.js"
+import type { DecisionRow } from "./views.js"
+import type { Emitter } from "./webhooks.js"
+
+export interface PushPayload {
+  title: string
+  body: string
+  url: string
+  tag: string
+  count?: number
+}
+
+export interface PushSender {
+  /** Asks for a notification round right away (new request). */
+  kick(): void
+  sendToDevice(deviceId: string, payload: PushPayload): Promise<number>
+  allowedEndpoint(endpoint: string): boolean
+}
+
+export interface NotifyConfig {
+  /** Time zone for the digest hours of `notify: "later"` requests. */
+  tz: string
+  /** Hours (in that zone) at which the digest of `notify: "later"` requests goes out. */
+  digestHours: number[]
+  /**
+   * Push bodies name the request (its title) and the requesters (AVAL_PUSH_SHOW_TITLE, default true).
+   * false: only "N decisions are waiting for you.", so APNs never carries the titles in clear.
+   */
+  showTitle?: boolean
+}
+
+export const DEFAULT_NOTIFY: NotifyConfig = { tz: "UTC", digestHours: [9, 18] }
+
+const PUSH_HOSTS = [".push.apple.com", "fcm.googleapis.com", ".push.services.mozilla.com", ".notify.windows.com"]
+const OPEN = ["pending", "delivered"]
+
+export function allowedPushEndpoint(endpoint: string): boolean {
+  try {
+    const host = new URL(endpoint).hostname
+    return PUSH_HOSTS.some((h) => (h.startsWith(".") ? host.endsWith(h) : host === h))
+  } catch {
+    return false
+  }
+}
+
+interface OpenRow {
+  id: string
+  client: string
+  binding_message: string
+  created_at: Date
+  notified_at: Date | null
+  delivered_at: Date | null
+  /** Notification hint of the request: `now` pushes at once, `later` joins the digest. */
+  notify: "now" | "later" | null
+  /** Rows from the removed v1 API have no `notify`: their `urgency` stands in (`low` = later). */
+  urgency: string
+}
+
+/** `now` unless the request asked for `later` (v1 rows: `urgency: "low"`). */
+export const wantsNow = (r: Pick<OpenRow, "notify" | "urgency">): boolean => (r.notify ?? (r.urgency === "low" ? "later" : "now")) === "now"
+
+/**
+ * Decides whether the notification round pushes now. Exported for tests.
+ * Any `now` request not yet notified: right away. Only `later`: at the digest hours (or after 12 h).
+ */
+export function pushDue(unnotified: OpenRow[], now: Date, cfg: Pick<NotifyConfig, "tz" | "digestHours"> = DEFAULT_NOTIFY): boolean {
+  if (unnotified.length === 0) return false
+  if (unnotified.some(wantsNow)) return true
+  const hour = Number(new Intl.DateTimeFormat("en-US", { hour: "numeric", hourCycle: "h23", timeZone: cfg.tz }).format(now))
+  return cfg.digestHours.includes(hour) || unnotified.some((r) => now.getTime() - r.created_at.getTime() >= 12 * 3600_000)
+}
+
+export function summarize(rows: Pick<OpenRow, "client" | "binding_message">[], showTitle = true): { title: string; body: string } {
+  if (!showTitle) return { title: "Aval", body: rows.length === 1 ? "1 decision is waiting for you." : `${rows.length} decisions are waiting for you.` }
+  if (rows.length === 1) return { title: "Aval · 1 decision", body: rows[0]!.binding_message }
+  const per = new Map<string, number>()
+  for (const r of rows) per.set(r.client, (per.get(r.client) ?? 0) + 1)
+  return { title: `Aval · ${rows.length} decisions`, body: [...per].map(([c, n]) => `${c} ${n}`).join(" · ") }
+}
+
+/** Expires what is overdue (optionally one request only), records it and emits `decision.expired`. */
+export async function expireDue(q: Db["query"], emitter: Emitter, opts: { id?: string; now?: Date } = {}): Promise<DecisionRow[]> {
+  const r = await q<DecisionRow>(
+    `UPDATE decisions SET state = 'expired', rev = nextval('rev_seq')
+      WHERE state = ANY($1) AND expires_at <= $2 ${opts.id ? "AND id = $3" : ""} RETURNING *`,
+    opts.id ? [OPEN, opts.now ?? new Date(), opts.id] : [OPEN, opts.now ?? new Date()],
+  )
+  for (const row of r.rows) {
+    await logEvent(q, row.id, "expired")
+    await emitter.decision(q, "decision.expired", row)
+    await enqueueCallback(q, row)
+  }
+  return r.rows
+}
+
+export function createNotifier(opts: {
+  db: Db
+  vapid: { publicKey: string; privateKey: string; subject: string } | null
+  /** Native app push (optional per instance). */
+  apns?: ApnsSender | null
+  emitter: Emitter
+  deliverer: { deliverDue(): Promise<number> }
+  cfg?: NotifyConfig
+  tickMs?: number
+}): PushSender & { start(): void; stop(): void; tick(now?: Date): Promise<void> } {
+  const { db, vapid, emitter } = opts
+  const apns = opts.apns ?? null
+  const cfg = opts.cfg ?? DEFAULT_NOTIFY
+  if (vapid) webpush.setVapidDetails(vapid.subject, vapid.publicKey, vapid.privateKey)
+  let timer: NodeJS.Timeout | null = null
+  let kickTimer: NodeJS.Timeout | null = null
+
+  async function send(sub: { endpoint: string; keys: { p256dh: string; auth: string } }, payload: PushPayload, urgent: boolean): Promise<boolean> {
+    if (!vapid) return false
+    try {
+      await webpush.sendNotification(sub, JSON.stringify(payload), { TTL: 86_400, urgency: urgent ? "high" : "normal", topic: "aval-inbox" })
+      await db.query("UPDATE push_subscriptions SET last_ok_at = now() WHERE endpoint = $1", [sub.endpoint])
+      return true
+    } catch (err) {
+      const code = (err as { statusCode?: number }).statusCode
+      if (code === 404 || code === 410) await db.query("DELETE FROM push_subscriptions WHERE endpoint = $1", [sub.endpoint])
+      else console.error("push:", code ?? (err as Error).message)
+      return false
+    }
+  }
+
+  async function sendAll(payload: PushPayload, urgent: boolean, deviceId?: string): Promise<number> {
+    const subs = await db.query<{ endpoint: string; keys: { p256dh: string; auth: string } }>(
+      `SELECT s.endpoint, s.keys FROM push_subscriptions s JOIN devices d ON d.id = s.device_id
+        WHERE d.revoked_at IS NULL ${deviceId ? "AND d.id = $1" : ""}`,
+      deviceId ? [deviceId] : [],
+    )
+    let ok = 0
+    for (const s of subs.rows) if (await send(s, payload, urgent)) ok++
+    if (apns) {
+      const tokens = await db.query<{ token: string; env: ApnsEnv }>(
+        `SELECT t.token, t.env FROM apns_tokens t JOIN devices d ON d.id = t.device_id
+          WHERE d.revoked_at IS NULL ${deviceId ? "AND d.id = $1" : ""}`,
+        deviceId ? [deviceId] : [],
+      )
+      for (const t of tokens.rows) {
+        const r = await apns.send(t.token, t.env, payload, urgent).catch((e) => ({ ok: false, gone: false, status: 0, reason: (e as Error).message }))
+        if (r.ok) {
+          ok++
+          await db.query("UPDATE apns_tokens SET last_ok_at = now() WHERE token = $1", [t.token])
+        } else if (r.gone) await db.query("DELETE FROM apns_tokens WHERE token = $1", [t.token])
+        else console.error("apns:", r.status, r.reason ?? "")
+      }
+    }
+    return ok
+  }
+
+  async function tick(now = new Date()): Promise<void> {
+    // The transaction only decides and enqueues; the network (push, webhooks) stays outside it.
+    const plan = await db.tx(async (q) => {
+      const lock = await q<{ ok: boolean }>("SELECT pg_try_advisory_xact_lock(7413002) AS ok")
+      if (!lock.rows[0]!.ok) return null
+      await expireDue(q, emitter, { now })
+      const open = await q<OpenRow>(
+        "SELECT id, client, binding_message, urgency, notify, created_at, notified_at, delivered_at FROM decisions WHERE state IN ('pending','delivered') ORDER BY created_at",
+      )
+      const unnotified = open.rows.filter((r) => !r.notified_at && !r.delivered_at)
+      let push: { payload: PushPayload; urgent: boolean; ids: string[] } | null = null
+      if (pushDue(unnotified, now, cfg)) {
+        const waiting = open.rows.filter((r) => !r.delivered_at)
+        const { title, body } = summarize(waiting, cfg.showTitle ?? true)
+        // A single decision: tapping the notification opens it directly (the SW navigates the PWA to /d/<id>).
+        const url = waiting.length === 1 ? `/d/${waiting[0]!.id}` : "/"
+        push = { payload: { title, body, url, tag: "aval-inbox", count: open.rows.length }, urgent: unnotified.some(wantsNow), ids: unnotified.map((r) => r.id) }
+        await q("UPDATE decisions SET notified_at = $2 WHERE id = ANY($1)", [push.ids, now])
+      }
+      return { push }
+    })
+    if (plan?.push) {
+      const sent = await sendAll(plan.push.payload, plan.push.urgent)
+      for (const id of plan.push.ids) await logEvent(db.query, id, "push", { sent })
+    }
+    await opts.deliverer.deliverDue()
+  }
+
+  const safeTick = () => tick().catch((err) => console.error("notifier:", (err as Error).message))
+
+  return {
+    kick() {
+      if (kickTimer) return
+      kickTimer = setTimeout(() => {
+        kickTimer = null
+        void safeTick()
+      }, 2000)
+    },
+    sendToDevice: (deviceId, payload) => sendAll(payload, false, deviceId),
+    allowedEndpoint: allowedPushEndpoint,
+    tick,
+    start() {
+      timer = setInterval(safeTick, opts.tickMs ?? 30_000)
+    },
+    stop() {
+      apns?.close()
+      if (timer) clearInterval(timer)
+      if (kickTimer) clearTimeout(kickTimer)
+    },
+  }
+}

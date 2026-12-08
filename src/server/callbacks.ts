@@ -1,0 +1,184 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// API v2 callbacks: when a request with `callback.url` reaches a final state (approved, answered,
+// denied, expired, cancelled), the result is POSTed there, signed with Standard Webhooks headers and
+// the per-request secret returned at creation (`callback_secret`). Same outbox pattern as the instance
+// webhooks: the delivery row is inserted in the transaction of the state change; delivery is at least
+// once with retries (the receiver dedupes by `webhook-id`).
+//
+// SSRF guard: by default only `https` URLs whose host resolves to public addresses. Checked when the
+// request is created and again before every attempt (DNS may change). Self-hosted setups that call
+// back into a private network turn it off with AVAL_CALLBACK_ALLOW_PRIVATE=1 (then http is allowed too).
+import { lookup as dnsLookup } from "node:dns"
+import { lookup } from "node:dns/promises"
+import { request as httpsRequest } from "node:https"
+import { request as httpRequest } from "node:http"
+import { BlockList, isIP } from "node:net"
+import type { Db } from "./db.js"
+import type { Receipts } from "./receipts.js"
+import { randomToken } from "./util.js"
+import { v2Result } from "./v2.js"
+import type { DecisionRow } from "./views.js"
+import { BACKOFF_S, sign } from "./webhooks.js"
+
+export class CallbackUrlError extends Error {}
+
+const blocked = new BlockList()
+for (const [net, prefix] of [
+  ["0.0.0.0", 8], ["10.0.0.0", 8], ["100.64.0.0", 10], ["127.0.0.0", 8], ["169.254.0.0", 16], ["172.16.0.0", 12],
+  ["192.0.0.0", 24], ["192.0.2.0", 24], ["192.88.99.0", 24], ["192.168.0.0", 16], ["198.18.0.0", 15], ["198.51.100.0", 24],
+  ["203.0.113.0", 24], ["224.0.0.0", 4], ["240.0.0.0", 4],
+] as const) blocked.addSubnet(net, prefix, "ipv4")
+for (const [net, prefix] of [["::", 128], ["::1", 128], ["64:ff9b::", 96], ["100::", 64], ["2001:db8::", 32], ["fc00::", 7], ["fe80::", 10], ["ff00::", 8]] as const) blocked.addSubnet(net, prefix, "ipv6")
+
+/** Is this IP literal a private, loopback, link-local, reserved or multicast address? */
+export function isPrivateAddress(ip: string): boolean {
+  const v = isIP(ip)
+  if (v === 4) return blocked.check(ip, "ipv4")
+  if (v === 6) {
+    const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/i.exec(ip)
+    if (mapped) return blocked.check(mapped[1]!, "ipv4")
+    return blocked.check(ip, "ipv6")
+  }
+  return true // not an IP: refuse
+}
+
+type Resolver = (host: string) => Promise<string[]>
+const dnsResolve: Resolver = async (host) => (await lookup(host, { all: true, verbatim: true })).map((a) => a.address)
+
+/**
+ * POST pinned to the checked addresses: the socket connects through a `lookup` that refuses private
+ * addresses, so DNS rebinding between the check and the connection cannot reach the internal network.
+ * Same contract as the bits of `fetch` used here (status, ok); no redirects are followed.
+ */
+export function pinnedPost(allowPrivate: boolean): typeof fetch {
+  return (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = new URL(String(input))
+    const body = String(init?.body ?? "")
+    const headers = Object.fromEntries(new Headers(init?.headers).entries())
+    const status = await new Promise<number>((resolve, reject) => {
+      const req = (url.protocol === "https:" ? httpsRequest : httpRequest)(url, {
+        method: "POST",
+        headers: { ...headers, "content-length": Buffer.byteLength(body) },
+        lookup: (host, options, cb) =>
+          dnsLookup(host, { ...options, all: false, verbatim: true }, (err, address, family) => {
+            if (!err && !allowPrivate && isPrivateAddress(address as string)) return cb(new Error(`resolved to a private address (${address})`), "", 0)
+            cb(err, address as string, family as number)
+          }),
+        signal: init?.signal ?? undefined,
+      }, (res) => {
+        res.resume()
+        res.on("end", () => resolve(res.statusCode ?? 0))
+      })
+      req.on("error", reject)
+      req.end(body)
+    })
+    return { status, ok: status >= 200 && status < 300 } as Response
+  }) as typeof fetch
+}
+
+/**
+ * Checks a callback URL. `allowPrivate` (AVAL_CALLBACK_ALLOW_PRIVATE=1) accepts http and private
+ * targets. Otherwise: https only, no credentials in the URL, and every resolved address public.
+ */
+export async function checkCallbackUrl(raw: string, opts: { allowPrivate: boolean; resolve?: Resolver }): Promise<URL> {
+  let url: URL
+  try {
+    url = new URL(raw)
+  } catch {
+    throw new CallbackUrlError("callback.url is not a valid URL")
+  }
+  if (url.protocol !== "https:" && !(opts.allowPrivate && url.protocol === "http:")) throw new CallbackUrlError("callback.url must be https")
+  if (url.username || url.password) throw new CallbackUrlError("callback.url must not carry credentials")
+  if (opts.allowPrivate) return url
+  const host = url.hostname.replace(/^\[|\]$/g, "")
+  if (/^localhost$|\.localhost$|\.local$|\.internal$/i.test(host)) throw new CallbackUrlError("callback.url must point to a public address")
+  let addresses: string[]
+  if (isIP(host)) addresses = [host]
+  else {
+    try {
+      addresses = await (opts.resolve ?? dnsResolve)(host)
+    } catch {
+      throw new CallbackUrlError(`callback.url host ${host} does not resolve`)
+    }
+  }
+  if (!addresses.length || addresses.some(isPrivateAddress)) throw new CallbackUrlError("callback.url must point to a public address")
+  return url
+}
+
+/** New per-request signing secret (Standard Webhooks format: whsec_ + base64 of 32 random bytes). */
+export function newCallbackSecret(): string {
+  return "whsec_" + Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString("base64")
+}
+
+const FINAL = ["approved", "edited", "answered", "denied", "expired", "cancelled"]
+
+/** Queues the callback of a request that reached a final state (in the transaction `q`). No-op without callback. */
+export async function enqueueCallback(q: Db["query"], row: DecisionRow): Promise<void> {
+  if (!row.callback_url || !FINAL.includes(row.state)) return
+  await q("INSERT INTO callback_deliveries (id, decision_id, url) VALUES ($1,$2,$3) ON CONFLICT (decision_id) DO NOTHING", [`msg_${randomToken(18)}`, row.id, row.callback_url])
+}
+
+export function createCallbackDeliverer(opts: { db: Db; receipts: Receipts; allowPrivate: boolean; publicOrigin?: string; fetchImpl?: typeof fetch; timeoutMs?: number; resolve?: Resolver }) {
+  const doFetch = opts.fetchImpl ?? pinnedPost(opts.allowPrivate)
+  const { db } = opts
+  return {
+    /** Delivers what is due. Safe with several replicas (SKIP LOCKED + 60 s lease), like the webhooks. */
+    async deliverDue(limit = 20): Promise<number> {
+      const claimed = await db.query<{ id: string; decision_id: string; url: string; body: string | null; attempts: number }>(
+        `UPDATE callback_deliveries SET next_at = now() + interval '60 seconds'
+          WHERE id IN (SELECT id FROM callback_deliveries WHERE status = 'pending' AND next_at <= now() ORDER BY created_at LIMIT $1 FOR UPDATE SKIP LOCKED)
+          RETURNING id, decision_id, url, body, attempts`,
+        [limit],
+      )
+      let ok = 0
+      for (const d of claimed.rows) {
+        const row = (await db.query<DecisionRow>("SELECT * FROM decisions WHERE id = $1", [d.decision_id])).rows[0]
+        if (!row?.callback_secret) {
+          await db.query("UPDATE callback_deliveries SET status = 'dead', last_error = 'request or secret missing' WHERE id = $1", [d.id])
+          continue
+        }
+        let body = d.body
+        if (body === null) {
+          body = JSON.stringify(await v2Result(row, opts.receipts, opts.publicOrigin))
+          await db.query("UPDATE callback_deliveries SET body = $2 WHERE id = $1", [d.id, body])
+        }
+        let error: string | null = null
+        try {
+          await checkCallbackUrl(d.url, { allowPrivate: opts.allowPrivate, resolve: opts.resolve })
+        } catch (err) {
+          // a URL that stopped being acceptable never will be again: give up at once
+          await db.query("UPDATE callback_deliveries SET status = 'dead', attempts = attempts + 1, last_error = $2 WHERE id = $1", [d.id, (err as Error).message])
+          await db.query("INSERT INTO events (decision_id, kind, data) VALUES ($1, 'callback_dead', $2)", [d.decision_id, JSON.stringify({ error: (err as Error).message })])
+          continue
+        }
+        const ts = Math.floor(Date.now() / 1000)
+        try {
+          const res = await doFetch(d.url, {
+            method: "POST",
+            redirect: "manual", // a redirect could point anywhere (SSRF): treated as a failure
+            headers: { "content-type": "application/json", "user-agent": "Aval-Callbacks/1", "webhook-id": d.id, "webhook-timestamp": String(ts), "webhook-signature": sign(row.callback_secret, d.id, ts, body) },
+            body,
+            signal: AbortSignal.timeout(opts.timeoutMs ?? 10_000),
+          })
+          if (!res.ok) error = `http ${res.status}`
+        } catch (err) {
+          error = (err as Error).message
+        }
+        if (!error) {
+          ok++
+          await db.query("UPDATE callback_deliveries SET status = 'delivered', delivered_at = now(), attempts = attempts + 1, last_error = NULL WHERE id = $1", [d.id])
+          await db.query("INSERT INTO events (decision_id, kind, data) VALUES ($1, 'callback_delivered', $2)", [d.decision_id, JSON.stringify({ attempts: d.attempts + 1 })])
+          continue
+        }
+        const wait = BACKOFF_S[d.attempts]
+        if (wait === undefined) {
+          await db.query("UPDATE callback_deliveries SET status = 'dead', attempts = attempts + 1, last_error = $2 WHERE id = $1", [d.id, error])
+          await db.query("INSERT INTO events (decision_id, kind, data) VALUES ($1, 'callback_dead', $2)", [d.decision_id, JSON.stringify({ error })])
+        } else {
+          await db.query("UPDATE callback_deliveries SET attempts = attempts + 1, last_error = $2, next_at = now() + make_interval(secs => $3) WHERE id = $1", [d.id, error, wait])
+        }
+      }
+      return ok
+    },
+  }
+}

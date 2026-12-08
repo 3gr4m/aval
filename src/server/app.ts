@@ -1,0 +1,880 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Aval routes. Two audiences, separated by host:
+//   /v2/*, /mcp  agents (API v2 over HTTP or MCP), only on the internal hosts
+//   /rs/*        resource servers (they consume receipts), only on the internal hosts
+//   /api/*       the approver's device (PWA, app, watch), on the public host
+import { Hono, type Context, type MiddlewareHandler } from "hono"
+import { bodyLimit } from "hono/body-limit"
+import { createLocalJWKSet, jwtVerify } from "jose"
+import {
+  generateAuthenticationOptions,
+  generateRegistrationOptions,
+  verifyAuthenticationResponse,
+  verifyRegistrationResponse,
+  type AuthenticationResponseJSON,
+  type RegistrationResponseJSON,
+} from "@simplewebauthn/server"
+import { b64url } from "../core/b64.js"
+import { canonicalize } from "../core/jcs.js"
+import { forbiddenChar } from "../core/text.js"
+import { batchChallenge, batchChallengeB64, GrantError, grantedHash, keyFingerprint, validateGranted, WATCH_POLL_PREFIX, watchEnrollChallengeB64 } from "../core/aval.js"
+import type { BatchItem, Granted } from "../core/types.js"
+import type { Db } from "./db.js"
+import { Policy } from "./policy.js"
+import { expireDue, type PushSender } from "./push.js"
+import { createReceipts, type ReceiptSigner } from "./receipts.js"
+import { logEvent, randomToken, readBody, safeEqual, sha256hex } from "./util.js"
+import { randomInt } from "node:crypto"
+import { toView, type DecisionRow } from "./views.js"
+import { IdentityError, type IdentityVerifier } from "./identity.js"
+import type { Emitter } from "./webhooks.js"
+import { parseWatchKey, publicKeySha256, verifyWatchSig, WatchKeyError } from "./watch.js"
+import { enqueueCallback } from "./callbacks.js"
+import { mountV2, onV2Decided } from "./v2.js"
+import { mountMcp } from "./mcp.js"
+import { clientAddress, DEFAULT_MAX_BODY_BYTES, DEFAULT_OPEN_RATE_LIMIT, purgeExpired, RateLimiter } from "./limits.js"
+
+export interface AppConfig {
+  publicOrigin: string
+  rpId: string
+  internalHosts: string[]
+  clients: Map<string, string>
+  oidc: { issuer: string; clientId: string }
+  vapidPublicKey: string | null
+  /** Instance with native push (APNs) configured. */
+  apns?: boolean
+  /** App IDs served in the apple-app-site-association; empty = the route answers 404. */
+  appleAppIds?: string[]
+  /** v2 callbacks may target http and private addresses (AVAL_CALLBACK_ALLOW_PRIVATE=1). */
+  callbackAllowPrivate?: boolean
+  /**
+   * AVAL_ALLOWED_SUBJECTS: when set, devices and passkeys of a subject no longer listed stop working
+   * (device auth and passkey login refuse them). Empty or absent: no check beyond enrollment.
+   */
+  allowedSubjects?: string[]
+  /** Header with the client address set by the edge (AVAL_CLIENT_IP_HEADER); absent = socket address. */
+  clientIpHeader?: string
+  /** Calls per minute per address to the routes anyone can call (AVAL_OPEN_RATE_LIMIT). */
+  openRateLimit?: number
+  /** Largest request body, in bytes (AVAL_MAX_BODY_BYTES). */
+  maxBodyBytes?: number
+  /** Extra origins the PWA may fetch (CSP connect-src), besides itself and the OIDC issuer. */
+  cspConnectSrc?: string[]
+  /** Concurrent long-poll holds per requester credential (beyond that, answers at once). */
+  maxHoldsPerClient?: number
+  /** Push bodies carry the request title (AVAL_PUSH_SHOW_TITLE, default true). */
+  pushShowTitle?: boolean
+  version: string
+}
+
+export interface Deps {
+  db: Db
+  cfg: AppConfig
+  signer: ReceiptSigner
+  identity: IdentityVerifier
+  push: PushSender
+  policy?: Policy
+  emitter?: Emitter
+  /** Long-poll: interval between database queries (ms). */
+  pollMs?: number
+}
+
+type Vars = { client: string; device: { id: string; subject: string; credential_id: string; kind: string; public_key: Buffer | null } }
+
+/** Pending watch enrollments live this long (pairing code shown on the watch). */
+const WATCH_ENROLL_TTL_MIN = 10
+/** Live enrollments at most (the start route is unauthenticated), in all and per client address. */
+const WATCH_ENROLL_MAX = 200
+const WATCH_ENROLL_PER_SOURCE = 3
+
+/** Routes a watch device token may call (the rest of /api/* is for web devices). */
+const WATCH_ROUTES = [/^\/api\/inbox$/, /^\/api\/batches$/, /^\/api\/decisions\/[^/]+(\/nudge|\/deny)?$/, /^\/api\/device\/forget$/]
+
+const OPEN = ["pending", "delivered"]
+
+function hostOf(c: Context): string {
+  // Only the Host header (the reverse proxy preserves it). Not X-Forwarded-Host: a client coming through a CDN could forge it.
+  return (c.req.header("host") ?? "").trim().replace(/:\d+$/, "").toLowerCase()
+}
+
+/**
+ * Security headers on every response. The PWA has no inline script; styles may be inline (Preact
+ * style attributes). It fetches itself and the OIDC issuer (discovery and token endpoint), plus any
+ * extra origin configured. Nothing may frame it.
+ */
+function securityHeaders(cfg: Pick<AppConfig, "oidc" | "cspConnectSrc">): MiddlewareHandler {
+  let issuer = ""
+  try {
+    issuer = new URL(cfg.oidc.issuer).origin
+  } catch {
+    issuer = ""
+  }
+  const connect = ["'self'", issuer, ...(cfg.cspConnectSrc ?? [])].filter(Boolean).join(" ")
+  const csp = [
+    "default-src 'self'",
+    "script-src 'self'",
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data:",
+    `connect-src ${connect}`,
+    "worker-src 'self'",
+    "manifest-src 'self'",
+    "object-src 'none'",
+    "base-uri 'none'",
+    "form-action 'self'",
+    "frame-ancestors 'none'",
+  ].join("; ")
+  return async (c, next) => {
+    await next()
+    c.header("content-security-policy", csp)
+    c.header("x-content-type-options", "nosniff")
+    c.header("referrer-policy", "no-referrer")
+    c.header("x-frame-options", "DENY")
+    c.header("permissions-policy", "camera=(), microphone=(), geolocation=()")
+  }
+}
+
+function apiError(c: Context, error: string, description: string, status: 401 | 403) {
+  return c.json({ error, error_description: description }, status)
+}
+
+export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
+  const { db, cfg, signer, identity, push } = deps
+  const policy = deps.policy ?? new Policy()
+  const emitter: Emitter = deps.emitter ?? { decision: async () => {}, batch: async () => {} }
+  const pollMs = deps.pollMs ?? 1500
+  const receipts = createReceipts(db, signer)
+  const app = new Hono<{ Variables: Vars }>()
+  // Every route: bounded request bodies (read before any handler), security headers.
+  app.use("*", bodyLimit({ maxSize: cfg.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES, onError: (c) => c.json({ error: "payload_too_large", error_description: `body larger than ${cfg.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES} bytes` }, 413) }))
+  app.use("*", securityHeaders(cfg))
+  // Routes anyone can call (they create tickets): a per-address rate limit.
+  const openLimiter = new RateLimiter(cfg.openRateLimit ?? DEFAULT_OPEN_RATE_LIMIT)
+  for (const path of ["/api/login/options", "/api/enroll/options", "/api/watch/enroll/start"]) {
+    app.use(path, async (c, next) => {
+      const wait = openLimiter.hit(clientAddress(c, cfg.clientIpHeader))
+      if (wait) {
+        c.header("retry-after", String(wait))
+        return c.json({ error: "slow_down", error_description: "too many attempts from this address; wait a moment" }, 429)
+      }
+      await next()
+    })
+  }
+  const allowed = cfg.allowedSubjects?.length ? new Set(cfg.allowedSubjects) : null
+  /** With an allow-list, only listed subjects keep using their devices and passkeys. */
+  const subjectAllowed = (subject: string) => !allowed || allowed.has(subject)
+
+  app.get("/health", async (c) => {
+    try {
+      await db.query("SELECT 1")
+      return c.json({ ok: true, version: cfg.version })
+    } catch {
+      return c.json({ ok: false, version: cfg.version }, 503)
+    }
+  })
+
+  const jwks = async (c: Context) => c.json(await signer.jwks())
+  app.get("/.well-known/aval-jwks.json", jwks)
+
+  // Universal Links (`/d/<id>` opens in the app) and passkeys in the app (same RP ID). Apple fetches this without following redirects.
+  app.get("/.well-known/apple-app-site-association", (c) => {
+    const apps = cfg.appleAppIds ?? []
+    if (!apps.length) return c.json({ error: "not_found" }, 404)
+    return c.json({
+      applinks: { details: [{ appIDs: apps, components: [{ "/": "/d/*" }, { "/": "/" }] }] },
+      webcredentials: { apps },
+    })
+  })
+
+  // ───────────────────────────── agents ─────────────────────────────
+
+  // Agent credential (/v2/* and /mcp): only on the internal hosts for now. The v1 routes (/agent/*,
+  // CIBA) are gone: nothing is mounted there, so they answer 404.
+  const agentAuth: MiddlewareHandler<{ Variables: Vars }> = async (c, next) => {
+    if (!cfg.internalHosts.includes(hostOf(c))) return c.json({ error: "not_found" }, 404)
+    const auth = c.req.header("authorization") ?? ""
+    const secret = auth.startsWith("Bearer ") ? auth.slice(7).trim() : ""
+    let client: string | null = null
+    for (const [name, value] of cfg.clients) if (secret && safeEqual(secret, value)) client = name
+    if (!client) return apiError(c, "invalid_client", "invalid client credential", 401)
+    if (policy.resourceServers[client]) return apiError(c, "unauthorized_client", "a resource server may only use /rs/*", 403)
+    c.set("client", client)
+    await next()
+  }
+
+  // ───────────────────── resource servers (/rs/*) ─────────────────────
+  // Whoever EXECUTES the action outside the agent (e.g. a gateway that holds the resource's
+  // credential). The agent presents the receipt; the resource server asks here for the
+  // confirmation and the single use.
+  app.use("/rs/*", async (c, next) => {
+    if (!cfg.internalHosts.includes(hostOf(c))) return c.json({ error: "not_found" }, 404)
+    const auth = c.req.header("authorization") ?? ""
+    const secret = auth.startsWith("Bearer ") ? auth.slice(7).trim() : ""
+    let client: string | null = null
+    for (const [name, value] of cfg.clients) if (secret && safeEqual(secret, value)) client = name
+    if (!client) return c.json({ error: "invalid_client" }, 401)
+    if (!policy.resourceServers[client]) return c.json({ error: "unauthorized_client", error_description: `${client} is not a resource server` }, 403)
+    c.set("client", client)
+    await next()
+  })
+
+  app.post("/rs/grants/consume", async (c) => {
+    const rsName = c.get("client") as string
+    const rs = policy.resourceServers[rsName]!
+    const body = await readBody(c)
+    const action = (body.action ?? {}) as Record<string, unknown>
+    let claims: Record<string, unknown>
+    try {
+      ;({ payload: claims } = await jwtVerify(String(body.receipt ?? ""), createLocalJWKSet(await signer.jwks()), { issuer: cfg.publicOrigin, algorithms: ["EdDSA"], typ: "aval-receipt+jwt" }))
+    } catch (err) {
+      return c.json({ error: "invalid_receipt", error_description: (err as Error).message }, 401)
+    }
+    const origin = String(claims.aud ?? "")
+    if (rs.origins && !rs.origins.includes(origin)) return c.json({ error: "forbidden_origin", error_description: `${rsName} does not serve requests from ${origin}` }, 403)
+    if (!rs.types.includes(String(action.type))) return c.json({ error: "forbidden_type", error_description: `${rsName} does not execute ${String(action.type)}` }, 403)
+    const out = await db.tx(async (q) => {
+      const r = await q<DecisionRow & { jti: string; exp: Date; uses: number; max_uses: number }>(
+        `SELECT d.*, g.jti, g.exp, g.uses, g.max_uses FROM grants g JOIN decisions d ON d.id = g.decision_id
+          WHERE g.jti = $1 FOR UPDATE OF g`,
+        [String(claims.jti ?? "")],
+      )
+      const row = r.rows[0]
+      if (!row || row.id !== claims.decision_id || row.client !== origin) return { status: 404 as const, body: { error: "no_grant" } }
+      if (row.exp.getTime() <= Date.now()) return { status: 409 as const, body: { error: "expired", error_description: "receipt expired" } }
+      if (row.uses >= row.max_uses) return { status: 409 as const, body: { error: "used", error_description: "receipt already used" } }
+      // Each approved action is single use: the first not yet consumed detail equal to this action.
+      const matches = row.granted!.authorization_details.map((d, idx) => ({ d, idx })).filter(({ d }) => sameAction(d, action))
+      if (!matches.length) return { status: 403 as const, body: { error: "outside_grant", error_description: "the action is not the approved one (different fields)" } }
+      const taken = new Set((await q<{ idx: number }>("SELECT idx FROM grant_uses WHERE jti = $1", [row.jti])).rows.map((u) => u.idx))
+      const hit = matches.find((m) => !taken.has(m.idx))
+      if (!hit) return { status: 409 as const, body: { error: "used", error_description: "this action of the receipt was already used" } }
+      const actionHash = (hit.d as { action_hash: string }).action_hash
+      await q("INSERT INTO grant_uses (jti, idx, action_hash, consumed_by) VALUES ($1,$2,$3,$4)", [row.jti, hit.idx, actionHash, rsName])
+      const uses = row.uses + 1
+      await q("UPDATE grants SET uses = $2, consumed_at = CASE WHEN $2 >= max_uses THEN now() ELSE consumed_at END WHERE jti = $1", [row.jti, uses])
+      await logEvent(q, row.id, "consumed", { matched: actionHash, index: hit.idx, uses, max_uses: row.max_uses, by: rsName })
+      return { status: 200 as const, body: { ok: true, decision_id: row.id, origin: row.client, decided_via: row.decided_via ?? "passkey", action_hash: actionHash, uses, max_uses: row.max_uses } }
+    })
+    return c.json(out.body, out.status)
+  })
+
+  app.post("/rs/decisions/:id/result", (c) => {
+    const rs = policy.resourceServers[c.get("client") as string]!
+    return recordResult(c, c.req.param("id"), { clients: rs.origins ?? null })
+  })
+
+  async function expireIfDue(row: DecisionRow): Promise<DecisionRow> {
+    if (OPEN.includes(row.state) && row.expires_at.getTime() <= Date.now()) {
+      const done = await db.tx((q) => expireDue(q, emitter, { id: row.id }))
+      return done[0] ?? (await db.query<DecisionRow>("SELECT * FROM decisions WHERE id = $1", [row.id])).rows[0]!
+    }
+    return row
+  }
+
+  /** Records the execution result (the agent that owns the request, or the resource server that executed it). */
+  async function recordResult(c: Context, id: string, where: { client?: string; clients?: string[] | null }) {
+    const out = await applyResult(id, await readBody(c), { ...where, ...(where.clients !== undefined ? { by: c.get("client") as string } : {}) })
+    return c.json(out.body, out.status)
+  }
+
+  /** The same, without the HTTP context (API v2 over HTTP and MCP call this one). */
+  async function applyResult(id: string, body: Record<string, unknown>, where: { client?: string; clients?: string[] | null; by?: string }): Promise<{ status: 200 | 400 | 409; body: Record<string, unknown> }> {
+    const status = body.status === "ok" ? "ok" : body.status === "failed" ? "failed" : null
+    if (!status) return { status: 400, body: { error: "invalid_request", error_description: "status: ok | failed" } }
+    const exit = body.exit_code === undefined ? undefined : Number(body.exit_code)
+    const summary = typeof body.summary === "string" ? body.summary.slice(0, 500) : undefined
+    const bad = summary === undefined ? null : forbiddenChar(summary)
+    if (bad) return { status: 400, body: { error: "invalid_request", error_description: `summary contains a control or invisible character (${bad})` } }
+    const result = { status, ...(Number.isFinite(exit) ? { exit_code: exit } : {}), ...(summary ? { summary } : {}), at: new Date().toISOString(), ...(where.by !== undefined ? { by: where.by } : {}) }
+    const row = await db.tx(async (q) => {
+      const params: unknown[] = [id.toUpperCase(), JSON.stringify(result)]
+      let filter = ""
+      if (where.client) {
+        params.push(where.client)
+        filter = `AND client = $${params.length}`
+      } else if (where.clients) {
+        params.push(where.clients)
+        filter = `AND client = ANY($${params.length})`
+      }
+      const r = await q<DecisionRow>(
+        `UPDATE decisions SET result = $2, executed_at = now(), rev = nextval('rev_seq')
+          WHERE id = $1 ${filter} AND state IN ('approved','edited') RETURNING *`,
+        params,
+      )
+      if (!r.rows[0]) return null
+      await logEvent(q, r.rows[0].id, status === "ok" ? "executed" : "failed", result)
+      await emitter.decision(q, status === "ok" ? "decision.executed" : "decision.failed", r.rows[0])
+      return r.rows[0]
+    })
+    if (!row) return { status: 409, body: { error: "not_approved", error_description: "only an approved request (allowed to this client) has a result" } }
+    push.kick() // deliver the webhook now, without waiting for the next notification round
+    return { status: 200, body: { id: row.id, result } }
+  }
+
+  // ───────────────────────────── device ─────────────────────────────
+
+  app.get("/api/config", (c) =>
+    c.json({
+      version: cfg.version,
+      rp_id: cfg.rpId,
+      origin: cfg.publicOrigin,
+      oidc: { issuer: cfg.oidc.issuer, client_id: cfg.oidc.clientId },
+      vapid_public_key: cfg.vapidPublicKey,
+      apns: cfg.apns ?? false,
+    }),
+  )
+
+  app.post("/api/enroll/options", async (c) => {
+    const body = await readBody(c)
+    let who
+    try {
+      who = await identity.verify(String(body.id_token ?? ""), typeof body.nonce === "string" ? body.nonce : "")
+    } catch (err) {
+      if (err instanceof IdentityError) return c.json({ error: "unauthorized", error_description: err.message }, 401)
+      throw err
+    }
+    const options = await generateRegistrationOptions({
+      rpName: "Aval",
+      rpID: cfg.rpId,
+      userName: who.name ?? who.subject,
+      userDisplayName: who.name ?? "Approver",
+      userID: new TextEncoder().encode(who.subject),
+      attestationType: "none",
+      authenticatorSelection: { residentKey: "preferred", userVerification: "required" },
+      supportedAlgorithmIDs: [-7, -257],
+      // No excludeCredentials on purpose: if the passkey on the device was replaced (a new key under the
+      // same id), enrolling again has to be able to recreate it; the INSERT below updates the public key
+      // when the id already exists.
+    })
+    const ticket = randomToken(18)
+    await purgeExpired(db.query)
+    await db.query("INSERT INTO enroll_tickets (id, subject, challenge, expires_at) VALUES ($1,$2,$3, now() + interval '5 minutes')", [ticket, who.subject, options.challenge])
+    return c.json({ ticket, options })
+  })
+
+  app.post("/api/enroll/verify", async (c) => {
+    const body = await readBody(c)
+    const t = await db.query<{ subject: string; challenge: string }>(
+      "DELETE FROM enroll_tickets WHERE id = $1 AND expires_at > now() RETURNING subject, challenge",
+      [String(body.ticket ?? "")],
+    )
+    if (!t.rows[0]) return c.json({ error: "invalid_ticket", error_description: "enrollment expired; sign in again" }, 400)
+    let v
+    try {
+      v = await verifyRegistrationResponse({
+        response: body.response as RegistrationResponseJSON,
+        expectedChallenge: t.rows[0].challenge,
+        expectedOrigin: cfg.publicOrigin,
+        expectedRPID: cfg.rpId,
+        requireUserVerification: true,
+      })
+    } catch (err) {
+      return c.json({ error: "invalid_credential", error_description: (err as Error).message }, 400)
+    }
+    if (!v.verified) return c.json({ error: "invalid_credential" }, 400)
+    const cred = v.registrationInfo.credential
+    // The AAGUID identifies the passkey provider (iCloud Keychain, password manager…): it helps to
+    // diagnose a provider that signs with a key different from the registered one.
+    const aaguid = v.registrationInfo.aaguid
+    console.log(`passkey enrollment: cred=${cred.id.slice(0, 10)} aaguid=${aaguid} fmt=${v.registrationInfo.fmt} backup=${v.registrationInfo.credentialBackedUp}`)
+    const name = String(body.device_name ?? "").slice(0, 80) || "device"
+    const token = `avd_${randomToken(32)}`
+    const deviceId = `dev_${randomToken(9)}`
+    const subject = t.rows[0].subject
+    const enrolled = await db.tx(async (q) => {
+      // Re-enrolling the same passkey refreshes its key; a credential id of ANOTHER subject is never
+      // touched (it would hand that subject's identity to whoever enrolled).
+      const up = await q(
+        `INSERT INTO credentials (id, subject, public_key, counter, transports, device_name, aaguid) VALUES ($1,$2,$3,$4,$5,$6,$7)
+         ON CONFLICT (id) DO UPDATE SET public_key = EXCLUDED.public_key, counter = EXCLUDED.counter, aaguid = EXCLUDED.aaguid
+          WHERE credentials.subject = EXCLUDED.subject
+         RETURNING id`,
+        [cred.id, subject, Buffer.from(cred.publicKey), cred.counter, JSON.stringify(cred.transports ?? []), name, aaguid],
+      )
+      if (!up.rows[0]) return false
+      await q("INSERT INTO devices (id, token_hash, subject, credential_id, name) VALUES ($1,$2,$3,$4,$5)", [deviceId, sha256hex(token), subject, cred.id, name])
+      await logEvent(q, null, "device_enrolled", { device_id: deviceId, credential_id: cred.id, name })
+      return true
+    })
+    if (!enrolled) {
+      await logEvent(db.query, null, "credential_conflict", { credential_id: cred.id, subject })
+      return c.json({ error: "credential_conflict", error_description: "this passkey already belongs to another account" }, 409)
+    }
+    return c.json({ device_token: token, device_id: deviceId, credential_id: cred.id })
+  })
+
+  // Sign in with an already enrolled passkey (e.g. a link opened in the browser, outside the installed
+  // PWA): the passkey is the same (synced), so one biometric check enrolls this context without OIDC.
+  app.post("/api/login/options", async (c) => {
+    const options = await generateAuthenticationOptions({ rpID: cfg.rpId, userVerification: "required", allowCredentials: [] })
+    const ticket = randomToken(18)
+    await purgeExpired(db.query)
+    await db.query("INSERT INTO enroll_tickets (id, subject, challenge, expires_at) VALUES ($1, '*login*', $2, now() + interval '5 minutes')", [ticket, options.challenge])
+    return c.json({ ticket, options })
+  })
+
+  app.post("/api/login/verify", async (c) => {
+    const body = await readBody(c)
+    const t = await db.query<{ challenge: string }>("DELETE FROM enroll_tickets WHERE id = $1 AND subject = '*login*' AND expires_at > now() RETURNING challenge", [String(body.ticket ?? "")])
+    if (!t.rows[0]) return c.json({ error: "invalid_ticket", error_description: "login expired; try again" }, 400)
+    const response = body.response as AuthenticationResponseJSON
+    const cred = (await db.query<{ id: string; subject: string; public_key: Buffer; counter: string; transports: string[] | null }>("SELECT * FROM credentials WHERE id = $1", [response?.id])).rows[0]
+    if (!cred) return c.json({ error: "unknown_credential", error_description: "passkey not enrolled in Aval; enroll the device" }, 401)
+    if (!subjectAllowed(cred.subject)) return c.json({ error: "subject_not_allowed", error_description: "this account can no longer approve on this instance" }, 403)
+    let v
+    try {
+      v = await verifyAuthenticationResponse({
+        response,
+        expectedChallenge: t.rows[0].challenge,
+        expectedOrigin: cfg.publicOrigin,
+        expectedRPID: cfg.rpId,
+        credential: { id: cred.id, publicKey: new Uint8Array(cred.public_key), counter: Number(cred.counter), transports: cred.transports ?? undefined },
+        requireUserVerification: true,
+      })
+    } catch (err) {
+      return c.json({ error: "bad_signature", error_description: (err as Error).message }, 401)
+    }
+    if (!v.verified) return c.json({ error: "bad_signature" }, 401)
+    const token = `avd_${randomToken(32)}`
+    const deviceId = `dev_${randomToken(9)}`
+    const name = String(body.device_name ?? "").slice(0, 80) || "browser"
+    await db.tx(async (q) => {
+      await q("UPDATE credentials SET counter = $2, last_used_at = now() WHERE id = $1", [cred.id, v.authenticationInfo.newCounter])
+      await q("INSERT INTO devices (id, token_hash, subject, credential_id, name) VALUES ($1,$2,$3,$4,$5)", [deviceId, sha256hex(token), cred.subject, cred.id, name])
+      await logEvent(q, null, "device_login", { device_id: deviceId, credential_id: cred.id, name })
+    })
+    return c.json({ device_token: token, device_id: deviceId, credential_id: cred.id })
+  })
+
+  app.post("/api/watch/enroll/start", async (c) => {
+    const body = await readBody(c)
+    let key
+    try {
+      key = parseWatchKey(body.public_key)
+    } catch (err) {
+      if (err instanceof WatchKeyError) return c.json({ error: "invalid_request", error_description: err.message }, 400)
+      throw err
+    }
+    const name = String(body.name ?? "").trim().slice(0, 60) || "Watch"
+    const source = clientAddress(c, cfg.clientIpHeader)
+    await purgeExpired(db.query)
+    const active = await db.query<{ n: string | number; mine: string | number }>("SELECT count(*) AS n, count(*) FILTER (WHERE source = $1) AS mine FROM watch_enrollments", [source])
+    if (Number(active.rows[0]?.mine ?? 0) >= WATCH_ENROLL_PER_SOURCE || Number(active.rows[0]?.n ?? 0) >= WATCH_ENROLL_MAX) {
+      return c.json({ error: "slow_down", error_description: "too many watch enrollments in progress; try again in a few minutes" }, 429)
+    }
+    const ticket = randomToken(24)
+    for (let i = 0; i < 5; i++) {
+      const code = String(randomInt(0, 1_000_000)).padStart(6, "0")
+      const r = await db.query(
+        `INSERT INTO watch_enrollments (ticket, code, public_key, name, expires_at, source)
+         SELECT $1, $2, $3, $4, now() + interval '${WATCH_ENROLL_TTL_MIN} minutes', $5
+          WHERE NOT EXISTS (SELECT 1 FROM watch_enrollments WHERE code = $2) RETURNING ticket`,
+        [ticket, code, key.raw, name, source],
+      )
+      if (r.rows[0]) return c.json({ ticket, code, expires_in: WATCH_ENROLL_TTL_MIN * 60, fingerprint: keyFingerprint(key.sha256) })
+    }
+    return c.json({ error: "slow_down", error_description: "try again" }, 429)
+  })
+
+  app.post("/api/watch/enroll/poll", async (c) => {
+    const body = await readBody(c)
+    const ticket = String(body.ticket ?? "")
+    const e = (await db.query<{ public_key: Buffer; device_id: string | null }>("SELECT public_key, device_id FROM watch_enrollments WHERE ticket = $1 AND expires_at > now()", [ticket])).rows[0]
+    const expired = () => c.json({ error: "expired", error_description: "enrollment expired; start again on the watch" }, 404)
+    if (!e) return expired()
+    if (!verifyWatchSig(e.public_key, new TextEncoder().encode(WATCH_POLL_PREFIX + ticket), body.sig)) return c.json({ error: "bad_signature", error_description: "the watch signature does not match" }, 401)
+    if (!e.device_id) return c.json({ status: "pending" })
+    const token = `avd_${randomToken(32)}`
+    const issued = await db.tx(async (q) => {
+      const del = await q("DELETE FROM watch_enrollments WHERE ticket = $1 AND device_id IS NOT NULL RETURNING device_id", [ticket])
+      if (!del.rows[0]) return false
+      const u = await q("UPDATE devices SET token_hash = $2 WHERE id = $1 AND revoked_at IS NULL RETURNING id", [e.device_id, sha256hex(token)])
+      if (!u.rows[0]) return false
+      await logEvent(q, null, "watch_token_issued", { device_id: e.device_id })
+      return true
+    })
+    if (!issued) return expired()
+    return c.json({ status: "approved", device_token: token, device_id: e.device_id })
+  })
+
+  app.use("/api/*", async (c, next) => {
+    const open = ["/api/config", "/api/enroll/options", "/api/enroll/verify", "/api/login/options", "/api/login/verify", "/api/watch/enroll/start", "/api/watch/enroll/poll"]
+    if (open.includes(c.req.path)) return next()
+    const auth = c.req.header("authorization") ?? ""
+    const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : ""
+    const r = token
+      ? await db.query<Vars["device"]>(
+          "UPDATE devices SET last_seen_at = now() WHERE token_hash = $1 AND revoked_at IS NULL RETURNING id, subject, credential_id, kind, public_key",
+          [sha256hex(token)],
+        )
+      : { rows: [] }
+    if (!r.rows[0]) return c.json({ error: "unauthorized", error_description: "device not enrolled or revoked" }, 401)
+    if (!subjectAllowed(r.rows[0].subject)) return c.json({ error: "subject_not_allowed", error_description: "this account can no longer approve on this instance" }, 403)
+    // A watch reads the inbox and signs batches with its own key; managing devices stays on the passkey devices.
+    if (r.rows[0].kind === "watch" && !WATCH_ROUTES.some((re) => re.test(c.req.path))) return c.json({ error: "forbidden", error_description: "route not available to the watch" }, 403)
+    c.set("device", r.rows[0])
+    await next()
+  })
+
+  async function enrollmentByCode(code: string) {
+    if (!/^\d{6}$/.test(code)) return null
+    const r = await db.query<{ ticket: string; public_key: Buffer; name: string; expires_at: Date }>(
+      "SELECT ticket, public_key, name, expires_at FROM watch_enrollments WHERE code = $1 AND expires_at > now() AND device_id IS NULL",
+      [code],
+    )
+    return r.rows.length === 1 ? r.rows[0]! : null // two live enrollments with one code: refuse, the watch starts again
+  }
+  const noEnrollment = (c: Context) => c.json({ error: "not_found", error_description: "code not found or expired; check the watch" }, 404)
+
+  app.post("/api/watch/enroll/lookup", async (c) => {
+    const body = await readBody(c)
+    const e = await enrollmentByCode(String(body.code ?? "").trim())
+    if (!e) return noEnrollment(c)
+    const pk = publicKeySha256(e.public_key)
+    return c.json({ name: e.name, public_key_sha256: pk, fingerprint: keyFingerprint(pk), expires_at: e.expires_at.toISOString() })
+  })
+
+  // The passkey of THIS device signs sha256(JCS({purpose, code, public_key_sha256})): the owner vouches
+  // for exactly this watch key. The assertion is kept with the watch (enrollment proof for receipts).
+  app.post("/api/watch/enroll/approve", async (c) => {
+    const body = await readBody(c)
+    const dev = c.get("device")
+    const code = String(body.code ?? "").trim()
+    const assertion = body.webauthn as AuthenticationResponseJSON | undefined
+    const e = await enrollmentByCode(code)
+    if (!e) return noEnrollment(c)
+    if (!assertion?.response?.signature || assertion.id !== dev.credential_id) return c.json({ error: "unknown_credential", error_description: "sign with the passkey of this device" }, 401)
+    const cred = (await db.query<{ id: string; public_key: Buffer; counter: string; transports: string[] | null }>("SELECT * FROM credentials WHERE id = $1 AND subject = $2", [assertion.id, dev.subject])).rows[0]
+    if (!cred) return c.json({ error: "unknown_credential", error_description: "passkey not enrolled" }, 401)
+    const pk = publicKeySha256(e.public_key)
+    let v
+    try {
+      v = await verifyAuthenticationResponse({
+        response: assertion,
+        expectedChallenge: await watchEnrollChallengeB64(code, pk),
+        expectedOrigin: cfg.publicOrigin,
+        expectedRPID: cfg.rpId,
+        credential: { id: cred.id, publicKey: new Uint8Array(cred.public_key), counter: Number(cred.counter), transports: cred.transports ?? undefined },
+        requireUserVerification: true,
+      })
+    } catch (err) {
+      return c.json({ error: "bad_signature", error_description: (err as Error).message }, 401)
+    }
+    if (!v.verified) return c.json({ error: "bad_signature" }, 401)
+    const deviceId = `dev_${randomToken(9)}`
+    const proof = {
+      credential_id: cred.id,
+      authenticator_data: assertion.response.authenticatorData,
+      client_data_json: assertion.response.clientDataJSON,
+      signature: assertion.response.signature,
+      code,
+      public_key_sha256: pk,
+    }
+    const ok = await db.tx(async (q) => {
+      const claimed = await q(
+        `UPDATE watch_enrollments SET device_id = $2, expires_at = now() + interval '${WATCH_ENROLL_TTL_MIN} minutes'
+          WHERE ticket = $1 AND device_id IS NULL AND expires_at > now() RETURNING ticket`,
+        [e.ticket, deviceId],
+      )
+      if (!claimed.rows[0]) return false
+      await q("UPDATE credentials SET counter = $2, last_used_at = now() WHERE id = $1", [cred.id, v.authenticationInfo.newCounter])
+      // Placeholder token hash (nobody knows the token): the real one is issued on the watch's signed poll.
+      await q(
+        "INSERT INTO devices (id, token_hash, subject, credential_id, name, kind, public_key, enrolled_by, enrollment_proof) VALUES ($1,$2,$3,$4,$5,'watch',$6,$7,$8)",
+        [deviceId, sha256hex(randomToken(32)), dev.subject, cred.id, e.name, e.public_key, dev.id, JSON.stringify(proof)],
+      )
+      await logEvent(q, null, "watch_enrolled", { device_id: deviceId, enrolled_by: dev.id, credential_id: cred.id, name: e.name, public_key_sha256: pk })
+      return true
+    })
+    if (!ok) return noEnrollment(c)
+    return c.json({ device_id: deviceId, name: e.name })
+  })
+
+  // The approver's devices (passkey and watch): list and revoke any of them, including this one.
+  app.get("/api/devices", async (c) => {
+    const me = c.get("device")
+    const r = await db.query<{ id: string; name: string | null; kind: string; created_at: Date; last_seen_at: Date | null; public_key: Buffer | null; web_push: boolean; apns: boolean }>(
+      `SELECT d.id, d.name, d.kind, d.created_at, d.last_seen_at, d.public_key,
+              EXISTS (SELECT 1 FROM push_subscriptions s WHERE s.device_id = d.id) AS web_push,
+              EXISTS (SELECT 1 FROM apns_tokens t WHERE t.device_id = d.id) AS apns
+         FROM devices d WHERE d.subject = $1 AND d.revoked_at IS NULL ORDER BY d.created_at`,
+      [me.subject],
+    )
+    return c.json({
+      devices: r.rows.map((d) => ({
+        id: d.id,
+        name: d.name,
+        kind: d.kind,
+        current: d.id === me.id,
+        created_at: d.created_at.toISOString(),
+        last_seen_at: d.last_seen_at?.toISOString() ?? null,
+        push: d.apns ? "apns" : d.web_push ? "web" : null,
+        ...(d.public_key ? { fingerprint: keyFingerprint(publicKeySha256(d.public_key)) } : {}),
+      })),
+    })
+  })
+
+  app.post("/api/devices/:id/revoke", async (c) => {
+    const id = c.req.param("id")
+    const r = await db.query("UPDATE devices SET revoked_at = now() WHERE id = $1 AND subject = $2 AND revoked_at IS NULL RETURNING id", [id, c.get("device").subject])
+    if (!r.rows[0]) return c.json({ error: "not_found" }, 404)
+    await db.query("DELETE FROM push_subscriptions WHERE device_id = $1", [id])
+    await db.query("DELETE FROM apns_tokens WHERE device_id = $1", [id])
+    await logEvent(db.query, null, "device_revoked", { device_id: id, by: c.get("device").id })
+    return c.json({ ok: true })
+  })
+
+  // "Open on iPhone": push to the subject's passkey devices (APNs + Web Push) pointing at the decision.
+  app.post("/api/decisions/:id/nudge", async (c) => {
+    const row = (await db.query<{ id: string; binding_message: string; state: string }>("SELECT id, binding_message, state FROM decisions WHERE id = $1", [c.req.param("id")])).rows[0]
+    if (!row) return c.json({ error: "not_found" }, 404)
+    if (!OPEN.includes(row.state)) return c.json({ error: "not_open", error_description: `${row.id} is already ${row.state}` }, 409)
+    const devices = await db.query<{ id: string }>("SELECT id FROM devices WHERE subject = $1 AND kind <> 'watch' AND revoked_at IS NULL", [c.get("device").subject])
+    let sent = 0
+    for (const d of devices.rows) sent += await push.sendToDevice(d.id, { title: "Aval", body: cfg.pushShowTitle === false ? "Open to decide." : `Open to decide: ${row.binding_message}`, url: `/d/${row.id}`, tag: `aval-${row.id}` })
+    await logEvent(db.query, row.id, "nudge", { by: c.get("device").id, sent })
+    return c.json({ sent })
+  })
+
+  app.get("/api/inbox", async (c) => {
+    const since = Math.max(Number(c.req.query("since") ?? 0) || 0, 0)
+    await db.tx((q) => expireDue(q, emitter))
+    // Fetching the inbox counts as "the approver opened the app" (the push notice is no longer needed).
+    await db.query("UPDATE decisions SET state = 'delivered', delivered_at = now(), rev = nextval('rev_seq') WHERE state = 'pending'")
+    // `open=1` (the watch): only what is still waiting for a decision.
+    const onlyOpen = c.req.query("open") === "1"
+    const r = await db.query<DecisionRow>(
+      `SELECT * FROM decisions
+        WHERE rev > $1 AND ${onlyOpen ? "state = ANY($2)" : "($1 > 0 OR state = ANY($2) OR coalesce(decided_at, created_at) > now() - interval '7 days')"}
+        ORDER BY rev LIMIT 500`,
+      [since, OPEN],
+    )
+    const creds = await db.query<{ id: string; transports: string[] | null }>("SELECT id, transports FROM credentials WHERE subject = $1", [c.get("device").subject])
+    const views = r.rows.map(toView)
+    const cursor = views.length ? views[views.length - 1]!.rev : since
+    return c.json({ decisions: views, cursor, server_time: new Date().toISOString(), credentials: creds.rows.map((x) => ({ id: x.id, transports: x.transports ?? [] })) })
+  })
+
+  app.get("/api/decisions/:id", async (c) => {
+    const r = await db.query<DecisionRow>("SELECT * FROM decisions WHERE id = $1", [c.req.param("id")])
+    if (!r.rows[0]) return c.json({ error: "not_found" }, 404)
+    const ev = await db.query("SELECT at, kind, data FROM events WHERE decision_id = $1 ORDER BY id", [c.req.param("id")])
+    return c.json({ decision: toView(r.rows[0]), events: ev.rows })
+  })
+
+  // Signed batch: one Face ID covers every item (spec §5.2). Idempotent by signature.
+  // A watch signs the same batch challenge with its enrolled key (`watch_sig`, ES256) instead of WebAuthn.
+  // Denying does not sign: it releases nothing (no grant, no receipt), so an enrolled device is enough
+  // (PWA, app or watch token). Same path as the batch: same state, events and webhooks.
+  app.post("/api/decisions/:id/deny", async (c) => {
+    const body = await readBody(c)
+    const row = (await db.query<DecisionRow>("SELECT * FROM decisions WHERE id = $1", [c.req.param("id")])).rows[0]
+    if (!row) return c.json({ error: "not_found" }, 404)
+    const g: Granted = { decision: "denied", authorization_details: [], comment: typeof body.comment === "string" ? body.comment.slice(0, 2000) : "" }
+    const item: BatchItem = { id: row.id, request_hash: row.request_hash, decision: "denied", granted_hash: await grantedHash(g) }
+    const dev = c.get("device")
+    const out = await applyBatch(c, [item], new Map([[row.id, g]]), `deny:${randomToken(12)}`, "device", dev.credential_id, null)
+    return c.json(out.results[0]!.status === "late" ? { ...out, error: "late" } : out)
+  })
+
+  app.post("/api/batches", async (c) => {
+    const body = await readBody(c)
+    const dev = c.get("device")
+    const isWatch = dev.kind === "watch"
+    const assertion = body.webauthn as AuthenticationResponseJSON | undefined
+    const watchSig = typeof body.watch_sig === "string" ? body.watch_sig : undefined
+    const items = body.items as { id: string; granted: Granted }[] | undefined
+    if (watchSig && !isWatch) return c.json({ error: "watch_sig_not_allowed", error_description: "only an enrolled watch signs with watch_sig" }, 403)
+    if ((isWatch ? !watchSig || assertion : !assertion?.response?.signature) || !Array.isArray(items) || items.length < 1 || items.length > 50) {
+      return c.json({ error: "invalid_request", error_description: isWatch ? "items (1 a 50) e watch_sig" : "items (1 a 50) e webauthn" }, 400)
+    }
+    const sigHash = sha256hex(isWatch ? watchSig! : assertion!.response.signature)
+    const prev = await db.query<{ result: unknown }>("SELECT result FROM batches WHERE sig_hash = $1", [sigHash])
+    if (prev.rows[0]) return c.json(prev.rows[0].result)
+
+    const ids = items.map((i) => String(i.id))
+    if (new Set(ids).size !== ids.length) return c.json({ error: "invalid_request", error_description: "repeated item" }, 400)
+    const rows = await db.query<DecisionRow>("SELECT * FROM decisions WHERE id = ANY($1)", [ids])
+    const byId = new Map(rows.rows.map((r) => [r.id, r]))
+    const batchItems: BatchItem[] = []
+    const validated = new Map<string, Granted>()
+    for (const item of items) {
+      const row = byId.get(item.id)
+      if (!row) return c.json({ error: "batch_changed", error_description: `${item.id} does not exist` }, 409)
+      try {
+        const g = await validateGranted(toView(row), item.granted)
+        validated.set(row.id, g)
+        batchItems.push({ id: row.id, request_hash: row.request_hash, decision: g.decision, granted_hash: await grantedHash(g) })
+      } catch (err) {
+        if (err instanceof GrantError) return c.json({ error: "invalid_grant", error_description: `${item.id}: ${err.message}` }, 422)
+        throw err
+      }
+    }
+    if (isWatch) {
+      if (!dev.public_key || !verifyWatchSig(dev.public_key, await batchChallenge(batchItems), watchSig)) {
+        console.error(`batch refused: watch signature of ${dev.id} does not match items=${ids.join(",")}`)
+        return c.json({ error: "bad_signature", error_description: "the watch signature does not match" }, 401)
+      }
+      const proof = { watch_sig: watchSig, public_key: b64url(dev.public_key), device_id: dev.id }
+      return c.json(await applyBatch(c, batchItems, validated, sigHash, "watch", `watch:${dev.id}`, proof))
+    }
+    const webauthn = assertion!
+    const credRow = await db.query<{ id: string; subject: string; public_key: Buffer; counter: string; transports: string[] | null }>(
+      "SELECT * FROM credentials WHERE id = $1",
+      [webauthn.id],
+    )
+    const cred = credRow.rows[0]
+    if (!cred || cred.subject !== dev.subject) {
+      console.error(`batch refused: unknown_credential ${webauthn.id} items=${ids.join(",")}`)
+      return c.json({ error: "unknown_credential", error_description: "passkey not enrolled" }, 401)
+    }
+    const expectedChallenge = await batchChallengeB64(batchItems)
+    // Refusal diagnostics: the challenge the server expects vs. what the device signed (nothing secret).
+    const diag = () => {
+      let got = "?"
+      try {
+        got = JSON.parse(Buffer.from(webauthn.response.clientDataJSON, "base64url").toString("utf8")).challenge
+      } catch {
+        got = "clientDataJSON unreadable"
+      }
+      return `items=${ids.join(",")} cred=${cred.id.slice(0, 10)} expected_challenge=${expectedChallenge} signed_challenge=${got} item_hashes=${JSON.stringify(batchItems.map((i) => [i.id, i.decision, i.request_hash.slice(7, 17), i.granted_hash.slice(7, 17)]))}`
+    }
+    let verified
+    try {
+      verified = await verifyAuthenticationResponse({
+        response: webauthn,
+        expectedChallenge,
+        expectedOrigin: cfg.publicOrigin,
+        expectedRPID: cfg.rpId,
+        credential: { id: cred.id, publicKey: new Uint8Array(cred.public_key), counter: Number(cred.counter), transports: cred.transports ?? undefined },
+        requireUserVerification: true,
+      })
+    } catch (err) {
+      console.error(`batch refused: ${(err as Error).message} ${diag()}`)
+      return c.json({ error: "bad_signature", error_description: (err as Error).message }, 401)
+    }
+    if (!verified.verified) {
+      console.error(`batch refused: signature does not match ${diag()}`)
+      return c.json({ error: "bad_signature", error_description: "the passkey of this device changed and does not match the enrolled one: in Settings, 'Forget this device' and enroll again (then discard and re-approve)" }, 401)
+    }
+
+    const newCounter = verified.authenticationInfo.newCounter
+    return c.json(await applyBatch(c, batchItems, validated, sigHash, "passkey", cred.id, webauthn, async (q) => {
+      await q("UPDATE credentials SET counter = $2, last_used_at = now() WHERE id = $1", [cred.id, newCounter])
+    }))
+  })
+
+  /** Applies a verified batch (passkey or watch) in one transaction and records it with its proof. */
+  async function applyBatch(
+    c: Context,
+    batchItems: BatchItem[],
+    validated: Map<string, Granted>,
+    sigHash: string,
+    via: "passkey" | "watch" | "device",
+    credentialId: string,
+    proof: unknown,
+    extra?: (q: Db["query"]) => Promise<void>,
+  ) {
+    const batchId = `B-${randomToken(9)}`
+    const result = await db.tx(async (q) => {
+      const results: { id: string; status: "applied" | "late"; state: string }[] = []
+      const applied: DecisionRow[] = []
+      for (const item of batchItems) {
+        const g = validated.get(item.id)!
+        const r = await q<DecisionRow>(
+          `UPDATE decisions SET state = $2, decision = $2, granted = $3, decided_at = now(), batch_id = $4, decided_via = $6, rev = nextval('rev_seq')
+            WHERE id = $1 AND state = ANY($5) AND expires_at > now() RETURNING *`,
+          [item.id, g.decision, JSON.stringify(g), batchId, OPEN, via],
+        )
+        if (r.rows[0]) {
+          applied.push(r.rows[0])
+          await onV2Decided(q, r.rows[0])
+          results.push({ id: item.id, status: "applied", state: g.decision })
+          await logEvent(q, item.id, "decided", { decision: g.decision, batch_id: batchId, comment: g.comment || undefined, ...(via !== "passkey" ? { via, device_id: c.get("device").id } : {}) })
+        } else {
+          const cur = await q<{ state: string }>("SELECT state FROM decisions WHERE id = $1", [item.id])
+          results.push({ id: item.id, status: "late", state: cur.rows[0]?.state ?? "unknown" })
+          await logEvent(q, item.id, "late_decision", { decision: g.decision, batch_id: batchId })
+        }
+      }
+      if (applied.length) await emitter.batch(q, batchId, applied)
+      const out = { batch_id: batchId, results }
+      await extra?.(q)
+      await q(
+        "INSERT INTO batches (id, device_id, credential_id, sig_hash, items, assertion, result) VALUES ($1,$2,$3,$4,$5,$6,$7)",
+        [batchId, c.get("device").id, credentialId, sigHash, JSON.stringify(batchItems), JSON.stringify(proof), JSON.stringify(out)],
+      )
+      return out
+    })
+    // v2 approvals: issue the receipt now, so callbacks and standing approvals always find it.
+    for (const r of result.results) {
+      if (r.status !== "applied" || (r.state !== "approved" && r.state !== "edited")) continue
+      const row = (await db.query<DecisionRow>("SELECT * FROM decisions WHERE id = $1 AND api_version = 2", [r.id])).rows[0]
+      if (row) await receipts.issue(row).catch((err) => console.error(`receipt ${row.id}:`, (err as Error).message))
+    }
+    push.kick() // the batch confirmation (webhook) goes out right away
+    return result
+  }
+
+  app.post("/api/push/subscribe", async (c) => {
+    const body = await readBody(c)
+    const endpoint = String(body.endpoint ?? "")
+    const keys = body.keys as { p256dh?: string; auth?: string } | undefined
+    if (!/^https:\/\//.test(endpoint) || !keys?.p256dh || !keys?.auth) return c.json({ error: "invalid_request" }, 400)
+    if (!push.allowedEndpoint(endpoint)) return c.json({ error: "invalid_request", error_description: "unknown push endpoint" }, 400)
+    await db.query(
+      `INSERT INTO push_subscriptions (endpoint, device_id, keys) VALUES ($1,$2,$3)
+       ON CONFLICT (endpoint) DO UPDATE SET device_id = EXCLUDED.device_id, keys = EXCLUDED.keys`,
+      [endpoint, c.get("device").id, JSON.stringify({ p256dh: keys.p256dh, auth: keys.auth })],
+    )
+    return c.json({ ok: true })
+  })
+
+  // APNs token of the native app; the device is the same one as the passkey login done inside the app.
+  app.post("/api/push/apns", async (c) => {
+    const body = await readBody(c)
+    const token = String(body.token ?? "").toLowerCase()
+    const env = body.env === "sandbox" ? "sandbox" : body.env === "production" ? "production" : null
+    if (!/^[0-9a-f]{64,200}$/.test(token) || !env) return c.json({ error: "invalid_request" }, 400)
+    await db.query(
+      `INSERT INTO apns_tokens (token, device_id, env) VALUES ($1,$2,$3)
+       ON CONFLICT (token) DO UPDATE SET device_id = EXCLUDED.device_id, env = EXCLUDED.env`,
+      [token, c.get("device").id, env],
+    )
+    return c.json({ ok: true })
+  })
+
+  app.post("/api/push/test", async (c) => {
+    const sent = await push.sendToDevice(c.get("device").id, { title: "Aval", body: "Notifications are working on this device.", url: "/", tag: "aval-test" })
+    return c.json({ sent })
+  })
+
+  app.post("/api/device/forget", async (c) => {
+    await db.query("UPDATE devices SET revoked_at = now() WHERE id = $1", [c.get("device").id])
+    await db.query("DELETE FROM push_subscriptions WHERE device_id = $1", [c.get("device").id])
+    await db.query("DELETE FROM apns_tokens WHERE device_id = $1", [c.get("device").id])
+    await logEvent(db.query, null, "device_revoked", { device_id: c.get("device").id })
+    return c.json({ ok: true })
+  })
+
+  const v2 = mountV2(app, {
+    db, policy, emitter, push, receipts, signer, pollMs,
+    callbackAllowPrivate: cfg.callbackAllowPrivate ?? false,
+    publicOrigin: cfg.publicOrigin,
+    agentAuth: agentAuth as MiddlewareHandler,
+    maxHolds: cfg.maxHoldsPerClient,
+    expireIfDue,
+    applyResult,
+  })
+  mountMcp(app, { service: v2, agentAuth: agentAuth as MiddlewareHandler, version: cfg.version })
+
+  return app
+}
+
+/**
+ * Is the action a resource server is about to execute the granted one? Only `aval_action` (API v2):
+ * the exact tool and payload (with the approved content, after edits).
+ */
+export function sameAction(d: Granted["authorization_details"][number], a: Record<string, unknown>): boolean {
+  if (d.type !== "aval_action" || a.type !== "aval_action") return false
+  return a.tool === d.tool && canonicalize((a.input ?? null) as never) === canonicalize(d.input)
+}

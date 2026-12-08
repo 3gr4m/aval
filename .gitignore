@@ -1,0 +1,14 @@
+node_modules
+dist/
+*.log
+.env
+.dev/
+
+# Apple apps
+apple/Config/Local.xcconfig
+apple/*.xcodeproj
+apple/build/
+
+# Swift package build output
+apple/AvalKit/.build/
+apple/AvalKit/.swiftpm/

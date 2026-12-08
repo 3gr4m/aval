@@ -1,0 +1,74 @@
+# SPDX-License-Identifier: AGPL-3.0-only
+# Example Docker Swarm stack for Aval. Replace the placeholders (your-org, your-network,
+# aval.example.com) with your own.
+#
+# Everything instance-specific (domains, OIDC, approvers, policy, webhooks, secrets) comes from the
+# environment; see docs/config.md. Here it is kept in Docker secrets: start.sh exports every file in
+# /run/secrets as an environment variable (file `aval_database_url` -> AVAL_DATABASE_URL).
+#
+# Create the secrets once, e.g.:
+#   printf '%s' 'postgres://aval:...@db:5432/aval' | docker secret create aval_database_url -
+#   printf '%s' 'https://aval.example.com'       | docker secret create aval_public_origin -
+#   ... (one per variable you set)
+# then deploy:
+#   docker stack deploy -c examples/docker-swarm/stack.yml aval
+#
+# Replicas are stateless (Postgres holds all state): the notification round takes an advisory lock
+# (one at a time) and webhook delivery is safe with several replicas (SKIP LOCKED).
+version: "3.9"
+
+networks:
+  edge:
+    # The overlay network your reverse proxy (Traefik, Caddy, nginx...) uses to reach services.
+    external: true
+    name: your-network
+
+configs:
+  aval_start:
+    file: ./start.sh
+
+secrets:
+  aval_database_url: { external: true }
+  aval_public_origin: { external: true }
+  aval_internal_hosts: { external: true }
+  aval_receipt_key: { external: true }
+  aval_oidc_issuer: { external: true }
+  aval_oidc_client_id: { external: true }
+  aval_allowed_subjects: { external: true }
+  aval_client_secret_agent_one: { external: true }
+
+services:
+  aval:
+    image: ghcr.io/your-org/aval:latest
+    command: ["sh", "/start.sh"]
+    environment:
+      NODE_ENV: production
+      PORT: "8080"
+    configs:
+      - source: aval_start
+        target: /start.sh
+    secrets:
+      - aval_database_url
+      - aval_public_origin
+      - aval_internal_hosts
+      - aval_receipt_key
+      - aval_oidc_issuer
+      - aval_oidc_client_id
+      - aval_allowed_subjects
+      - aval_client_secret_agent_one
+    networks:
+      - edge
+    # Route the public host (aval.example.com) and an internal-only host (e.g. aval.internal.example)
+    # to port 8080 in your reverse proxy. The internal host must be listed in AVAL_INTERNAL_HOSTS and
+    # must not be reachable from the internet.
+    deploy:
+      replicas: 2
+      update_config:
+        parallelism: 1
+        order: start-first
+      restart_policy:
+        condition: any
+        delay: 5s
+      resources:
+        limits:
+          memory: 256M

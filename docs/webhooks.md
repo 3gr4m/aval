@@ -1,0 +1,95 @@
+# Instance webhooks
+
+Aval notifies external systems (e.g. a messaging bot) with signed webhooks in the
+**[Standard Webhooks](https://www.standardwebhooks.com/)** format. Aval does not know what instant messaging,
+e-mail or Slack are: the receiver turns the event into whatever channel it wants.
+
+Instance webhooks are the secondary option, for listening to every request of the instance. For a
+single request, API v2 has the per-request `callback` (same signature format, the body is the
+request's result with its receipt): see [api-v2.md](api-v2.md#callbacks).
+
+## Configuration (`AVAL_WEBHOOKS`)
+
+```json
+[
+  {
+    "id": "messaging-bot",
+    "url": "http://bot:8080/aval",
+    "secret_env": "AVAL_WEBHOOK_SECRET_BOT",
+    "events": ["batch.decided", "decision.executed", "decision.failed"],
+    "origins": ["coordinator"],
+    "include_action": false
+  }
+]
+```
+
+| Field | What |
+|---|---|
+| `id` | Name of the destination (shows up in the logs). |
+| `url` | Where the `POST` goes. Recommended: an address only reachable on the private network. |
+| `secret` or `secret_env` | HMAC secret. Format `whsec_<base64>` (Standard Webhooks) or plain text. Prefer `secret_env` (the name of another env var), so the secret is not repeated inside the JSON. |
+| `events` | Which events. Absent = all. `decision.escalated` (removed with the v1 API) is accepted and ignored. |
+| `origins` | Only requests from these clients. Absent = all. |
+| `include_action` | Includes `authorization_details` (tool, input, content…) in the payload. Default `false`: the payload carries only the summary (`binding_message`). |
+
+## Delivery
+
+- `POST` with `content-type: application/json` and the headers:
+  - `webhook-id`: unique id of the message (the same on retries). **Dedupe by it.**
+  - `webhook-timestamp`: Unix seconds of the attempt.
+  - `webhook-signature`: `v1,<base64(HMAC-SHA256(key, "<webhook-id>.<webhook-timestamp>.<body>"))>`.
+    The key is the base64 after `whsec_` (or the bytes of the text, without the prefix).
+- Any `2xx` = delivered. Another status or a network error = new attempt in 30 s, 2 min, 10 min,
+  1 h, 3 h, 6 h and 12 h (~22 h in total); after that the message is dropped and recorded as
+  `webhook_dead` in the request's events. 10 s timeout per attempt.
+- At least once, no ordering between messages. The event is queued in the same transaction as the
+  state change: no event without a change, no change without an event.
+- Reject messages whose `webhook-timestamp` is more than 5 min away from your clock.
+
+## Events
+
+Body: `{"type": "<event>", "timestamp": "<ISO>", "data": {…}}`.
+
+| Event | When | `data` |
+|---|---|---|
+| `decision.pending` | a request was opened | `{decision}` |
+| `batch.decided` | a decision was applied: a signed batch, a denial or a standing approval | `{batch_id, decided_via, items: [decision…]}` (only the origins the destination listens to) |
+| `decision.executed` | the requester (`POST /v2/requests/:id/result`, MCP `report_result`) or a resource server (`POST /rs/decisions/:id/result`) reported execution `ok` | `{decision}` with `result` |
+| `decision.failed` | the same, with execution `failed` | `{decision}` with `result` |
+| `decision.expired` | the deadline passed without a decision | `{decision}` |
+| `decision.cancelled` | the requester withdrew the request | `{decision}` |
+
+`decision`:
+
+```jsonc
+{
+  "id": "D-123", "state": "approved", "binding_message": "delete the test service",
+  "origin": { "client": "coordinator", "daemon": "…", "agent_id": "…", "agent_title": "…", "session": "…", "channel": "…" },
+  "refs": [{ "system": "tasks", "id": "T-9", "url": "https://…", "label": "…" }],
+  "created_at": "…", "expires_at": "…", "decided_at": "…",
+  "decision": "approved", "decided_via": "passkey", "comment": "…",
+  "result": { "status": "ok", "exit_code": 0, "summary": "…", "at": "…" },
+  "url": "https://aval.example.com/d/D-123"
+  // "authorization_details": [...] only with include_action
+}
+```
+
+`decided_via`: `passkey`, `watch`, `device` (denied without signing) or `standing`. Requests decided
+through the removed v1 API may carry other values (e.g. `voice`). Removed with the v1 API: the
+`decision.escalated` event and the `urgency` and `risk` fields of `decision`.
+
+## Verification (Node)
+
+```js
+import { createHmac, timingSafeEqual } from "node:crypto"
+
+function verify(secret, headers, body) {
+  const id = headers["webhook-id"], ts = headers["webhook-timestamp"], sigs = headers["webhook-signature"]
+  if (Math.abs(Date.now() / 1000 - Number(ts)) > 300) return false
+  const key = secret.startsWith("whsec_") ? Buffer.from(secret.slice(6), "base64") : Buffer.from(secret)
+  const expected = Buffer.from("v1," + createHmac("sha256", key).update(`${id}.${ts}.${body}`).digest("base64"))
+  return sigs.split(" ").some((s) => { const b = Buffer.from(s); return b.length === expected.length && timingSafeEqual(b, expected) })
+}
+```
+
+The official Standard Webhooks libraries (several languages) verify this format too.
