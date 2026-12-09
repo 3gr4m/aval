@@ -7,5 +7,5 @@ for f in /run/secrets/*; do
   [ -f "$f" ] || continue
   export "$(basename "$f" | tr 'a-z-' 'A-Z_')"="$(cat "$f")"
 done
-[ -f /app/dist/server.mjs ] || { echo "ERROR: dist/server.mjs is missing from the image"; exit 1; }
+[ -f /app/dist/server.mjs ] || { echo "ERROR: dist/server.mjs is missing: deliver the built dist/ to the host directory mounted at /app"; exit 1; }
 exec node /app/dist/server.mjs

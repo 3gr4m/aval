@@ -1,6 +1,14 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-# Example Docker Swarm stack for Aval. Replace the placeholders (your-org, your-network,
-# aval.example.com) with your own.
+# Example Docker Swarm stack for Aval. Replace the placeholders (your-network, aval.example.com)
+# with your own.
+#
+# No image to build: the service runs the stock Node image and reads the built app from a host
+# directory, bind-mounted read-only. On every node that may run the service (pin them with a
+# placement constraint if you prefer):
+#   npm ci && npm run build                                     # anywhere, e.g. in your CI
+#   rsync -a --delete dist package.json <node>:/srv/aval/app/   # dist/ is self-contained
+# To ship a new version, deliver the new dist/ the same way and roll the service:
+#   docker service update --force aval_aval
 #
 # Everything instance-specific (domains, OIDC, approvers, policy, webhooks, secrets) comes from the
 # environment; see docs/config.md. Here it is kept in Docker secrets: start.sh exports every file in
@@ -39,11 +47,18 @@ secrets:
 
 services:
   aval:
-    image: ghcr.io/your-org/aval:latest
+    image: node:22-bookworm-slim
+    user: node
+    working_dir: /app
     command: ["sh", "/start.sh"]
     environment:
       NODE_ENV: production
       PORT: "8080"
+    volumes:
+      - type: bind
+        source: /srv/aval/app
+        target: /app
+        read_only: true
     configs:
       - source: aval_start
         target: /start.sh
@@ -58,6 +73,12 @@ services:
       - aval_client_secret_agent_one
     networks:
       - edge
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://localhost:8080/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
     # Route the public host (aval.example.com) and an internal-only host (e.g. aval.internal.example)
     # to port 8080 in your reverse proxy. The internal host must be listed in AVAL_INTERNAL_HOSTS and
     # must not be reachable from the internet.

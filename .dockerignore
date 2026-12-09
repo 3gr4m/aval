@@ -1,9 +1,0 @@
-node_modules
-dist
-.dev
-.git
-apple
-assets
-examples
-*.log
-.env
