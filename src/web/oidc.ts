@@ -3,6 +3,9 @@
 // authorize device enrollment. Returns to /signin with the code.
 import { b64url } from "../core/b64"
 import { sha256 } from "../core/hash"
+import { href, scoped } from "./base"
+
+const OIDC_KEY = scoped("aval.oidc")
 
 interface Pending {
   state: string
@@ -19,10 +22,10 @@ export async function startLogin(issuer: string, clientId: string): Promise<neve
     nonce: b64url(crypto.getRandomValues(new Uint8Array(16))),
     createdAt: Date.now(),
   }
-  sessionStorage.setItem("aval.oidc", JSON.stringify({ ...p, token_endpoint: doc.token_endpoint }))
+  sessionStorage.setItem(OIDC_KEY, JSON.stringify({ ...p, token_endpoint: doc.token_endpoint }))
   const q = new URLSearchParams({
     client_id: clientId,
-    redirect_uri: `${location.origin}/signin`,
+    redirect_uri: `${location.origin}${href("/signin")}`,
     response_type: "code",
     scope: "openid profile",
     state: p.state,
@@ -38,8 +41,8 @@ export async function startLogin(issuer: string, clientId: string): Promise<neve
 /** Exchanges the code for the id_token (with this sign-in's nonce, which the server checks). Throws with a readable message if anything does not match. */
 export async function finishLogin(clientId: string): Promise<{ idToken: string; nonce: string }> {
   const params = new URLSearchParams(location.search)
-  const raw = sessionStorage.getItem("aval.oidc")
-  sessionStorage.removeItem("aval.oidc")
+  const raw = sessionStorage.getItem(OIDC_KEY)
+  sessionStorage.removeItem(OIDC_KEY)
   if (params.get("error")) throw new Error(`sign-in declined: ${params.get("error")}`)
   if (!raw) throw new Error("sign-in was not started on this device; try again")
   const p = JSON.parse(raw) as Pending & { token_endpoint: string }
@@ -47,7 +50,7 @@ export async function finishLogin(clientId: string): Promise<{ idToken: string; 
   const res = await fetch(p.token_endpoint, {
     method: "POST",
     headers: { "content-type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({ grant_type: "authorization_code", code: params.get("code") ?? "", redirect_uri: `${location.origin}/signin`, client_id: clientId, code_verifier: p.verifier }),
+    body: new URLSearchParams({ grant_type: "authorization_code", code: params.get("code") ?? "", redirect_uri: `${location.origin}${href("/signin")}`, client_id: clientId, code_verifier: p.verifier }),
     signal: AbortSignal.timeout(15_000),
   })
   const data = await res.json()

@@ -56,7 +56,7 @@ Required environment (full reference in [docs/config.md](docs/config.md)):
 | Variable | What |
 |---|---|
 | `AVAL_DATABASE_URL` | Postgres connection string; the schema is applied at boot |
-| `AVAL_PUBLIC_ORIGIN` | Where approvers open the PWA (`https://aval.example.com`); passkeys need https except on localhost |
+| `AVAL_PUBLIC_ORIGIN` | Where approvers open the PWA (`https://aval.example.com`, or under a path: `https://aval.example.com/a/acme`, see [docs/config.md](docs/config.md#running-under-a-path)); passkeys need https except on localhost |
 | `AVAL_INTERNAL_HOSTS` | Hosts that may call the agent API (`/v2`, `/mcp`, `/rs`); keep them off the internet |
 | `AVAL_RECEIPT_KEY` | Ed25519 private JWK that signs receipts (public key at `/.well-known/aval-jwks.json`) |
 | `AVAL_OIDC_ISSUER`, `AVAL_OIDC_CLIENT_ID` | OIDC provider and public (PKCE) client used to enroll devices |

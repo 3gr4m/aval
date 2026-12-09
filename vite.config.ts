@@ -5,6 +5,8 @@ import preact from "@preact/preset-vite"
 // The SW becomes /sw.js (no hash: the browser always looks it up at that path); everything else goes to /assets.
 export default defineConfig({
   root: "src/web",
+  // Relative URLs: the same build serves any path prefix (the server makes index.html absolute under it).
+  base: "./",
   publicDir: "public",
   plugins: [preact()],
   define: { __AVAL_PRECACHE__: "self.__AVAL_PRECACHE__", __AVAL_VERSION__: "self.__AVAL_VERSION__" },

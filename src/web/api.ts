@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Server calls with a short timeout: mobile networks drop often, and the app must never hang
 // waiting. A network error becomes `Offline`, which the UI treats as "stays in the queue".
+import { href } from "./base"
 import { kv } from "./store"
 
 export class Offline extends Error {}
@@ -18,7 +19,7 @@ export async function api<T>(path: string, opts: { method?: string; body?: unkno
   }
   let res: Response
   try {
-    res = await fetch(path, {
+    res = await fetch(href(path), {
       method: opts.method ?? (opts.body === undefined ? "GET" : "POST"),
       headers,
       body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
