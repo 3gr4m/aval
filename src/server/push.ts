@@ -110,6 +110,8 @@ export function createNotifier(opts: {
   deliverer: { deliverDue(): Promise<number> }
   cfg?: NotifyConfig
   tickMs?: number
+  /** Path prefix of the public origin ("" without one): push targets open `<prefix>/d/<id>`. */
+  basePath?: string
 }): PushSender & { start(): void; stop(): void; tick(now?: Date): Promise<void> } {
   const { db, vapid, emitter } = opts
   const apns = opts.apns ?? null
@@ -173,7 +175,7 @@ export function createNotifier(opts: {
         const waiting = open.rows.filter((r) => !r.delivered_at)
         const { title, body } = summarize(waiting, cfg.showTitle ?? true)
         // A single decision: tapping the notification opens it directly (the SW navigates the PWA to /d/<id>).
-        const url = waiting.length === 1 ? `/d/${waiting[0]!.id}` : "/"
+        const url = waiting.length === 1 ? `${opts.basePath ?? ""}/d/${waiting[0]!.id}` : `${opts.basePath ?? ""}/`
         push = { payload: { title, body, url, tag: "aval-inbox", count: open.rows.length }, urgent: unnotified.some(wantsNow), ids: unnotified.map((r) => r.id) }
         await q("UPDATE decisions SET notified_at = $2 WHERE id = ANY($1)", [push.ids, now])
       }

@@ -62,7 +62,10 @@ function positiveInt(name: string, fallback: number): number {
 }
 
 export function loadConfig(): Config {
-  const publicOrigin = env("AVAL_PUBLIC_ORIGIN").replace(/\/$/, "")
+  const publicOrigin = env("AVAL_PUBLIC_ORIGIN").replace(/\/+$/, "")
+  // May carry a path (the instance under a prefix), never a query or fragment.
+  const parsed = new URL(publicOrigin)
+  if (parsed.search || parsed.hash || parsed.username || parsed.password) throw new Error("AVAL_PUBLIC_ORIGIN: scheme, host, port and an optional path only")
   const vapidPriv = process.env.AVAL_VAPID_PRIVATE_KEY
   return {
     port: Number(env("PORT", "8080")),

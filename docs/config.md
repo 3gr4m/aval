@@ -10,7 +10,7 @@ local setup see [examples/docker-compose.yml](../examples/docker-compose.yml).
 | Variable | What |
 |---|---|
 | `AVAL_DATABASE_URL` | Postgres (`postgres://…`). The schema is applied at boot (idempotent). |
-| `AVAL_PUBLIC_ORIGIN` | Public origin of the PWA (`https://aval.example.com`). Also the `iss` of the receipts and the base of the links in webhooks, callbacks and results (`url`). |
+| `AVAL_PUBLIC_ORIGIN` | Public origin of the PWA (`https://aval.example.com`), optionally with a path (`https://aval.example.com/a/acme`, see [Running under a path](#running-under-a-path)). Also the `iss` of the receipts and the base of the links in webhooks, callbacks and results (`url`). |
 | `AVAL_INTERNAL_HOSTS` | Hosts (comma-separated) that may call the agent routes (`/v2/*`, `/mcp`) and the resource server routes (`/rs/*`). Any other `Host` gets 404 there. Use a name only reachable on the private network. |
 | `AVAL_RECEIPT_KEY` | Ed25519 private JWK (`{"kty":"OKP","crv":"Ed25519","d":…,"x":…,"kid":…}`) that signs the receipts. The public key is served at `/.well-known/aval-jwks.json`. |
 | `AVAL_OIDC_ISSUER` | OIDC issuer that authorizes **device enrollment** (keys from the discovery `jwks_uri`). The id_token must be signed with an asymmetric algorithm and carry the `nonce` the PWA sent with that login. |
@@ -22,11 +22,11 @@ local setup see [examples/docker-compose.yml](../examples/docker-compose.yml).
 
 | Variable | Default | What |
 |---|---|---|
-| `AVAL_RP_ID` | host of `AVAL_PUBLIC_ORIGIN` | WebAuthn RP ID. Changing it invalidates the enrolled passkeys. |
+| `AVAL_RP_ID` | host of `AVAL_PUBLIC_ORIGIN` | WebAuthn RP ID (never includes the path). Changing it invalidates the enrolled passkeys. |
 | `AVAL_OIDC_MAX_AGE` | `600` | Maximum age (s) of the id_token at enrollment. |
 | `AVAL_VAPID_PUBLIC_KEY` / `AVAL_VAPID_PRIVATE_KEY` | — | Web Push. Without them there is no Web Push. Changing them invalidates the subscriptions (the device turns notifications on again in Settings). |
 | `AVAL_APNS_KEY` / `AVAL_APNS_KEY_ID` / `AVAL_APNS_TEAM_ID` / `AVAL_APNS_TOPIC` | — | Native push (APNs) for the iOS app: the Apple team's `.p8` key (PEM; a literal `\n` becomes a line break), key id, team id and the app's bundle ID. Without them, Web Push only. The app sends its token after login; each token records whether it is sandbox (development build) or production. |
-| `AVAL_APPLE_APP_IDS` | — | App IDs (`TEAMID.bundle.id`, comma-separated) served at `/.well-known/apple-app-site-association`: Universal Links (`/d/<id>` opens in the app) and passkeys of the same RP ID inside the app. Empty = 404. The edge must serve this route with a direct 200 (no redirect or login). |
+| `AVAL_APPLE_APP_IDS` | — | App IDs (`TEAMID.bundle.id`, comma-separated) served at `/.well-known/apple-app-site-association`: Universal Links (`/d/<id>` opens in the app) and passkeys of the same RP ID inside the app. Empty = 404. The edge must serve this route with a direct 200 (no redirect or login). Only without a path in `AVAL_PUBLIC_ORIGIN`; under a path the host operator serves it (see below). |
 | `AVAL_VAPID_SUBJECT` | `AVAL_PUBLIC_ORIGIN` | `mailto:` or `https:` contact of the operator. |
 | `AVAL_POLICY` | (product default) | Policy as JSON, see below. |
 | `AVAL_WEBHOOKS` | — | Outgoing instance webhooks as JSON, see [webhooks.md](webhooks.md). |
@@ -47,6 +47,47 @@ Each requester credential holds at most 20 long-poll calls (`wait`) at once; bey
 answers at once (`202` pending with `retry_after: 5`).
 
 `AVAL_ESCALATE_AFTER_S` (v1) is no longer read.
+
+## Running under a path
+
+`AVAL_PUBLIC_ORIGIN` may carry a path, e.g. `https://aval.example.com/a/acme`. Then everything lives
+under `/a/acme/`: the PWA and its assets, `/api/*`, `/v2/*`, `/mcp`, `/rs/*`, `/health` and
+`/.well-known/aval-jwks.json`. Decision links (`url`), push targets, the receipt `iss`
+(`https://aval.example.com/a/acme`), the OIDC redirect (`<AVAL_PUBLIC_ORIGIN>/signin`), the service
+worker scope and the manifest `start_url`/`scope` all follow. `/a/acme` redirects to `/a/acme/`;
+anything outside the path is a 404. The edge forwards the path unchanged (no stripping).
+
+- The WebAuthn RP ID stays the host, so one passkey works for every instance on that host. Device
+  tokens, data and receipt keys do not: each instance has its own database and enrollment. In the
+  browser each instance keeps its own local storage and caches.
+- `/.well-known/apple-app-site-association` must be at the host root, so Aval does not serve it under
+  a path. The host operator serves it, listing each instance's paths (`/a/acme/d/*`, `/a/acme/`).
+- The built PWA (`dist/web`) is the same for any path: it uses relative URLs, and the server rewrites
+  `index.html` and the manifest for the path and adds `<meta name="aval-base" content="/a/acme/">`,
+  which the app reads at runtime.
+
+### Embedding
+
+`createApp(deps)` (`src/server/app.ts`) returns a Hono app whose routes are relative to the path of
+`deps.cfg.publicOrigin`. A host app mounts it at that same path; pass `webDir` to serve the PWA too:
+
+```ts
+import { Hono } from "hono"
+import { createApp } from "./src/server/app.js"
+import { basePathOf } from "./src/server/util.js"
+
+const publicOrigin = "https://aval.example.com/a/acme"
+const acme = createApp({ db, cfg: { publicOrigin, /* … */ }, signer, identity, push, webDir: "dist/web" })
+
+const host = new Hono()
+host.route(basePathOf(publicOrigin), acme) // "/a/acme"; Hono's basePath() works the same way
+// host.route("/a/beta", createApp({ db: otherDb, cfg: { publicOrigin: "https://aval.example.com/a/beta", … }, … }))
+```
+
+The mount path must equal the path of `publicOrigin`. Give each instance its own database, receipt
+key (`receiptSigner(jwk, publicOrigin)`) and notifier (`createNotifier({ …, basePath })`, so push
+targets carry the path). Several instances in one process are independent apps; nothing is shared
+between them.
 
 ## `AVAL_POLICY`
 

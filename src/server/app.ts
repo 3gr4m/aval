@@ -23,7 +23,8 @@ import type { Db } from "./db.js"
 import { Policy } from "./policy.js"
 import { expireDue, type PushSender } from "./push.js"
 import { createReceipts, type ReceiptSigner } from "./receipts.js"
-import { logEvent, randomToken, readBody, safeEqual, sha256hex } from "./util.js"
+import { basePathOf, logEvent, originOf, randomToken, readBody, safeEqual, sha256hex, stripBase } from "./util.js"
+import { mountWeb } from "./web.js"
 import { randomInt } from "node:crypto"
 import { toView, type DecisionRow } from "./views.js"
 import { IdentityError, type IdentityVerifier } from "./identity.js"
@@ -35,6 +36,11 @@ import { mountMcp } from "./mcp.js"
 import { clientAddress, DEFAULT_MAX_BODY_BYTES, DEFAULT_OPEN_RATE_LIMIT, purgeExpired, RateLimiter } from "./limits.js"
 
 export interface AppConfig {
+  /**
+   * Public URL of the instance, optionally with a path (`https://aval.example.com/a/acme`): receipt
+   * `iss`, decision links and push targets derive from it. With a path, mount the app there
+   * (`host.route("/a/acme", app)`); routes are registered relative to it.
+   */
   publicOrigin: string
   rpId: string
   internalHosts: string[]
@@ -77,6 +83,8 @@ export interface Deps {
   emitter?: Emitter
   /** Long-poll: interval between database queries (ms). */
   pollMs?: number
+  /** Built PWA (`dist/web`) to serve under the same prefix; absent = API only. */
+  webDir?: string
 }
 
 type Vars = { client: string; device: { id: string; subject: string; credential_id: string; kind: string; public_key: Buffer | null } }
@@ -144,6 +152,12 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
   const pollMs = deps.pollMs ?? 1500
   const receipts = createReceipts(db, signer)
   const app = new Hono<{ Variables: Vars }>()
+  // Path prefix of the public origin ("" without one). Routes are registered relative to it: a host
+  // mounts this app at the prefix (`host.route(base, app)`); route checks read the relative path.
+  const base = basePathOf(cfg.publicOrigin)
+  const relPath = (c: Context) => stripBase(c.req.path, base)
+  // WebAuthn compares scheme, host and port only: passkeys work for any prefix on the same host.
+  const webauthnOrigin = originOf(cfg.publicOrigin)
   // Every route: bounded request bodies (read before any handler), security headers.
   app.use("*", bodyLimit({ maxSize: cfg.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES, onError: (c) => c.json({ error: "payload_too_large", error_description: `body larger than ${cfg.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES} bytes` }, 413) }))
   app.use("*", securityHeaders(cfg))
@@ -178,7 +192,8 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
   // Universal Links (`/d/<id>` opens in the app) and passkeys in the app (same RP ID). Apple fetches this without following redirects.
   app.get("/.well-known/apple-app-site-association", (c) => {
     const apps = cfg.appleAppIds ?? []
-    if (!apps.length) return c.json({ error: "not_found" }, 404)
+    // Apple reads it at the host root only: under a prefix the host operator serves it (docs/config.md).
+    if (!apps.length || base) return c.json({ error: "not_found" }, 404)
     return c.json({
       applinks: { details: [{ appIDs: apps, components: [{ "/": "/d/*" }, { "/": "/" }] }] },
       webcredentials: { apps },
@@ -363,7 +378,7 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
       v = await verifyRegistrationResponse({
         response: body.response as RegistrationResponseJSON,
         expectedChallenge: t.rows[0].challenge,
-        expectedOrigin: cfg.publicOrigin,
+        expectedOrigin: webauthnOrigin,
         expectedRPID: cfg.rpId,
         requireUserVerification: true,
       })
@@ -425,7 +440,7 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
       v = await verifyAuthenticationResponse({
         response,
         expectedChallenge: t.rows[0].challenge,
-        expectedOrigin: cfg.publicOrigin,
+        expectedOrigin: webauthnOrigin,
         expectedRPID: cfg.rpId,
         credential: { id: cred.id, publicKey: new Uint8Array(cred.public_key), counter: Number(cred.counter), transports: cred.transports ?? undefined },
         requireUserVerification: true,
@@ -498,7 +513,7 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
 
   app.use("/api/*", async (c, next) => {
     const open = ["/api/config", "/api/enroll/options", "/api/enroll/verify", "/api/login/options", "/api/login/verify", "/api/watch/enroll/start", "/api/watch/enroll/poll"]
-    if (open.includes(c.req.path)) return next()
+    if (open.includes(relPath(c))) return next()
     const auth = c.req.header("authorization") ?? ""
     const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : ""
     const r = token
@@ -510,7 +525,7 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
     if (!r.rows[0]) return c.json({ error: "unauthorized", error_description: "device not enrolled or revoked" }, 401)
     if (!subjectAllowed(r.rows[0].subject)) return c.json({ error: "subject_not_allowed", error_description: "this account can no longer approve on this instance" }, 403)
     // A watch reads the inbox and signs batches with its own key; managing devices stays on the passkey devices.
-    if (r.rows[0].kind === "watch" && !WATCH_ROUTES.some((re) => re.test(c.req.path))) return c.json({ error: "forbidden", error_description: "route not available to the watch" }, 403)
+    if (r.rows[0].kind === "watch" && !WATCH_ROUTES.some((re) => re.test(relPath(c)))) return c.json({ error: "forbidden", error_description: "route not available to the watch" }, 403)
     c.set("device", r.rows[0])
     await next()
   })
@@ -551,7 +566,7 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
       v = await verifyAuthenticationResponse({
         response: assertion,
         expectedChallenge: await watchEnrollChallengeB64(code, pk),
-        expectedOrigin: cfg.publicOrigin,
+        expectedOrigin: webauthnOrigin,
         expectedRPID: cfg.rpId,
         credential: { id: cred.id, publicKey: new Uint8Array(cred.public_key), counter: Number(cred.counter), transports: cred.transports ?? undefined },
         requireUserVerification: true,
@@ -630,7 +645,7 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
     if (!OPEN.includes(row.state)) return c.json({ error: "not_open", error_description: `${row.id} is already ${row.state}` }, 409)
     const devices = await db.query<{ id: string }>("SELECT id FROM devices WHERE subject = $1 AND kind <> 'watch' AND revoked_at IS NULL", [c.get("device").subject])
     let sent = 0
-    for (const d of devices.rows) sent += await push.sendToDevice(d.id, { title: "Aval", body: cfg.pushShowTitle === false ? "Open to decide." : `Open to decide: ${row.binding_message}`, url: `/d/${row.id}`, tag: `aval-${row.id}` })
+    for (const d of devices.rows) sent += await push.sendToDevice(d.id, { title: "Aval", body: cfg.pushShowTitle === false ? "Open to decide." : `Open to decide: ${row.binding_message}`, url: `${base}/d/${row.id}`, tag: `aval-${row.id}` })
     await logEvent(db.query, row.id, "nudge", { by: c.get("device").id, sent })
     return c.json({ sent })
   })
@@ -743,7 +758,7 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
       verified = await verifyAuthenticationResponse({
         response: webauthn,
         expectedChallenge,
-        expectedOrigin: cfg.publicOrigin,
+        expectedOrigin: webauthnOrigin,
         expectedRPID: cfg.rpId,
         credential: { id: cred.id, publicKey: new Uint8Array(cred.public_key), counter: Number(cred.counter), transports: cred.transports ?? undefined },
         requireUserVerification: true,
@@ -844,7 +859,7 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
   })
 
   app.post("/api/push/test", async (c) => {
-    const sent = await push.sendToDevice(c.get("device").id, { title: "Aval", body: "Notifications are working on this device.", url: "/", tag: "aval-test" })
+    const sent = await push.sendToDevice(c.get("device").id, { title: "Aval", body: "Notifications are working on this device.", url: `${base}/`, tag: "aval-test" })
     return c.json({ sent })
   })
 
@@ -866,6 +881,7 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
     applyResult,
   })
   mountMcp(app, { service: v2, agentAuth: agentAuth as MiddlewareHandler, version: cfg.version })
+  if (deps.webDir) mountWeb(app, { webDir: deps.webDir, basePath: base })
 
   return app
 }

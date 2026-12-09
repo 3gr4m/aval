@@ -7,6 +7,7 @@ import { buildGranted, grantedHash } from "../core/aval"
 import type { DecisionView, Draft } from "../core/types"
 import { Card, decidedViaText, DetailView, onlyQuestions, relTime, type SignedFn } from "./cards"
 import { api, ApiError, Offline } from "./api"
+import { appPath, href } from "./base"
 import { finishLogin, startLogin } from "./oidc"
 import { flushOutbox, prepareBatch, queueDenials, signPrepared, type Prepared } from "./sign"
 import { allDecisions, delOutbox, getDraft, idb, kv, outbox, putDraft, saveDecisions, type OutboxBatch } from "./store"
@@ -30,19 +31,19 @@ const standalone = () =>
   !!native() || matchMedia("(display-mode: standalone)").matches || (navigator as { standalone?: boolean }).standalone === true
 
 function go(path: string) {
-  history.pushState(null, "", path)
+  history.pushState(null, "", href(path))
   dispatchEvent(new PopStateEvent("popstate"))
 }
 
 function replace(path: string) {
-  history.replaceState(null, "", path)
+  history.replaceState(null, "", href(path))
   dispatchEvent(new PopStateEvent("popstate"))
 }
 
 function usePath(): string {
-  const [path, setPath] = useState(location.pathname)
+  const [path, setPath] = useState(appPath(location.pathname))
   useEffect(() => {
-    const on = () => setPath(location.pathname)
+    const on = () => setPath(appPath(location.pathname))
     addEventListener("popstate", on)
     return () => removeEventListener("popstate", on)
   }, [])
@@ -112,7 +113,7 @@ function Enroll({ config, error, onLogin }: { config: Config | null; error: stri
   }
   return (
     <main class="pad">
-      <img class="logo-big" src="/logo.png" alt="" />
+      <img class="logo-big" src={href("/logo.png")} alt="" />
       <h1>Aval</h1>
       <p>Decision center for your agents. This device is not enrolled yet.</p>
       {!standalone() && <p class="hint">On iPhone: Share → <b>Add to Home Screen</b>, then open it from the icon. Notifications only work this way.</p>}
@@ -167,9 +168,9 @@ function Callback({ config, onDone }: { config: Config; onDone: (msg: string) =>
       const proof = await startAuthentication({ optionsJSON: { ...proofOpts.options, allowCredentials: [{ id: created.credential_id, type: "public-key", transports: ["internal"] }] } })
       try {
         const lv = await api<{ device_token: string }>("/api/login/verify", { body: { ticket: proofOpts.ticket, response: proof, device_name: "proof" }, auth: false })
-        await fetch("/api/device/forget", { method: "POST", headers: { authorization: `Bearer ${lv.device_token}`, "content-type": "application/json" }, body: "{}" }).catch(() => {})
+        await fetch(href("/api/device/forget"), { method: "POST", headers: { authorization: `Bearer ${lv.device_token}`, "content-type": "application/json" }, body: "{}" }).catch(() => {})
       } catch (e) {
-        await fetch("/api/device/forget", { method: "POST", headers: { authorization: `Bearer ${created.device_token}`, "content-type": "application/json" }, body: "{}" }).catch(() => {})
+        await fetch(href("/api/device/forget"), { method: "POST", headers: { authorization: `Bearer ${created.device_token}`, "content-type": "application/json" }, body: "{}" }).catch(() => {})
         throw new Error("This passkey does not sign correctly (the password manager used seems incompatible). Delete the Aval passkey you just created and enroll again, saving it to the system keychain. Detail: " + ((e as Error).message ?? e))
       }
       await kv.set("device_token", created.device_token)
@@ -195,7 +196,7 @@ function Callback({ config, onDone }: { config: Config; onDone: (msg: string) =>
           <p class="small">{step}</p>
         </>
       ) : <p>{step}</p>}
-      {error && <button onClick={() => { history.replaceState(null, "", "/"); location.reload() }}>Back</button>}
+      {error && <button onClick={() => { history.replaceState(null, "", href("/")); location.reload() }}>Back</button>}
     </main>
   )
 }
@@ -297,7 +298,7 @@ function History({ decisions }: { decisions: DecisionView[] }) {
     <main>
       {done.length === 0 && <p class="pad empty">No history yet.</p>}
       {done.map((d) => (
-        <a key={d.id} class="card done" href={`/d/${d.id}`} onClick={(e) => { e.preventDefault(); go(`/d/${d.id}`) }}>
+        <a key={d.id} class="card done" href={href(`/d/${d.id}`)} onClick={(e) => { e.preventDefault(); go(`/d/${d.id}`) }}>
           <div class="row"><span class="id">{d.id}</span><span class={`chip st-${d.state}`}>{DECISION_LABEL[d.state] ?? d.state}</span>{d.result && <span class={`chip ${d.result.status === "ok" ? "ok" : "deny"}`}>{d.result.status === "ok" ? "executed" : "failed"}</span>}<span class="grow" /><span class="small">{relTime(d.decided_at ?? d.expires_at)}</span></div>
           <div class="binding">{d.binding_message}</div>
           {(d.decided_via === "watch" || d.decided_via === "standing") && <div class="small">{decidedViaText(d.decided_via)}</div>}
@@ -370,7 +371,7 @@ interface DeviceRow { id: string; name: string | null; kind: string; current: bo
 async function forgetThisDevice(): Promise<void> {
   await api("/api/device/forget", { body: {} }).catch(() => {})
   for (const s of ["kv", "inbox", "drafts", "outbox"] as const) await idb.clear(s)
-  location.assign("/")
+  location.assign(href("/"))
 }
 
 interface StandingRow { id: string; client: string; title: string; tool: string; uses_total: number | null; uses_left: number | null; uses_count: number; expires_at: string | null; created_at: string; active: boolean }
@@ -563,15 +564,15 @@ function App() {
   return (
     <>
       <header>
-        <a class="brand" href="/" onClick={(e) => { e.preventDefault(); go("/") }}><img class="logo" src="/logo.png" alt="" />Aval {openCount > 0 && <span class="badge">{openCount}</span>}</a>
+        <a class="brand" href={href("/")} onClick={(e) => { e.preventDefault(); go("/") }}><img class="logo" src={href("/logo.png")} alt="" />Aval {openCount > 0 && <span class="badge">{openCount}</span>}</a>
         <span class="grow" />
         {select && path === "/" && <button class="link on" onClick={() => setSelect(false)}>Done</button>}
         <details class="menu" key={path}>
           <summary aria-label="menu">⋯</summary>
           <div class="menu-list" onClick={(e) => { (e.currentTarget.parentElement as HTMLDetailsElement).open = false }}>
             {path === "/" && !select && <button onClick={() => setSelect(true)}>Select multiple</button>}
-            <a href="/history" onClick={(e) => { e.preventDefault(); go("/history") }}>History</a>
-            <a href="/settings" onClick={(e) => { e.preventDefault(); go("/settings") }}>Settings</a>
+            <a href={href("/history")} onClick={(e) => { e.preventDefault(); go("/history") }}>History</a>
+            <a href={href("/settings")} onClick={(e) => { e.preventDefault(); go("/settings") }}>Settings</a>
             <button disabled={syncing} onClick={() => void sync()}>{syncing ? "Syncing…" : "Sync now"}</button>
           </div>
         </details>
@@ -602,7 +603,7 @@ function App() {
   )
 }
 
-if ("serviceWorker" in navigator) navigator.serviceWorker.register("/sw.js").catch(() => {})
+if ("serviceWorker" in navigator) navigator.serviceWorker.register(href("/sw.js")).catch(() => {})
 render(<App />, document.getElementById("app")!)
 
 export { b64url }

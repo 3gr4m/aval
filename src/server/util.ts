@@ -38,3 +38,23 @@ export async function readBody(c: Context): Promise<Record<string, unknown>> {
     return {}
   }
 }
+
+/**
+ * Path prefix of a public origin: `https://aval.example.com/a/acme` → `/a/acme`; no path → "".
+ * Every route of the app lives under it (the PWA, `/api/*`, `/v2/*`, `/mcp`, `/.well-known/aval-jwks.json`).
+ */
+export function basePathOf(publicOrigin: string): string {
+  return new URL(publicOrigin).pathname.replace(/\/+$/, "")
+}
+
+/** Scheme, host and port only (what a browser puts in WebAuthn `clientData.origin`). */
+export function originOf(publicOrigin: string): string {
+  return new URL(publicOrigin).origin
+}
+
+/** Request path relative to the prefix (`/a/acme/api/inbox` → `/api/inbox`); outside the prefix, unchanged. */
+export function stripBase(path: string, base: string): string {
+  if (!base) return path
+  if (path === base) return "/"
+  return path.startsWith(`${base}/`) ? path.slice(base.length) : path
+}

@@ -2,6 +2,7 @@
 // IndexedDB: the inbox (full requests), decision drafts, the outbox (signed batches not yet
 // sent) and key-value (device token, cursor, config). All of it works offline.
 import type { DecisionView, Draft, Granted } from "../core/types"
+import { scoped } from "./base"
 
 export interface OutboxBatch {
   id: string // local
@@ -13,7 +14,7 @@ export interface OutboxBatch {
   tries: number
 }
 
-const DB_NAME = "aval"
+const DB_NAME = scoped("aval")
 const STORES = ["kv", "inbox", "drafts", "outbox"] as const
 type StoreName = (typeof STORES)[number]
 

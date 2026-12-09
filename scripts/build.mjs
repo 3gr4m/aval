@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// After `vite build`: (1) injects into sw.js the list of files to keep offline, plus the version;
+// After `vite build`: (1) injects into sw.js the list of files to keep offline (relative to the
+// instance prefix, which the SW reads from its own URL), plus the version;
 // (2) bundles the server into a single file (no node_modules at runtime: only dist/ is deployed).
 import { build } from "esbuild"
 import { createHash } from "node:crypto"
@@ -13,11 +14,11 @@ const walk = (d) => {
   for (const f of readdirSync(d)) {
     const p = join(d, f)
     if (statSync(p).isDirectory()) walk(p)
-    else files.push("/" + relative(web, p))
+    else files.push(relative(web, p))
   }
 }
 walk(web)
-const precache = files.filter((f) => f !== "/sw.js" && !f.endsWith(".map")).sort()
+const precache = files.filter((f) => f !== "sw.js" && !f.endsWith(".map")).sort()
 const hash = createHash("sha256")
 for (const f of precache) hash.update(f + readFileSync(join(web, f)))
 hash.update(readFileSync(join(web, "sw.js"))) // a change in the SW alone also changes the cache
