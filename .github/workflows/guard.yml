@@ -1,0 +1,32 @@
+# Publication guard: every commit must use a noreply identity, and no file may contain terms
+# from the maintainers' private denylist (kept as a repository secret, never in the tree).
+name: guard
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Commit identities are noreply
+        run: |
+          bad=$(git log --format='%h %ae %ce' | awk '$2 !~ /(^noreply@github\.com|@users\.noreply\.github\.com)$/ || $3 !~ /(^noreply@github\.com|@users\.noreply\.github\.com)$/')
+          if [ -n "$bad" ]; then echo "::error::commits with a non-noreply identity:"; echo "$bad" | cut -d' ' -f1; exit 1; fi
+      - name: Private denylist
+        env:
+          DENYLIST: ${{ secrets.PUBLIC_DENYLIST }}
+        run: |
+          if [ -z "$DENYLIST" ]; then echo "::notice::no denylist available (fork PR): skipped"; exit 0; fi
+          if git grep -qiE "$DENYLIST" -- . ':!package-lock.json'; then
+            echo "::error::files match the private denylist (paths only):"; git grep -liE "$DENYLIST" -- . ':!package-lock.json'; exit 1
+          fi
+      - name: Secrets (gitleaks, whole history)
+        run: |
+          curl -sSfL https://github.com/gitleaks/gitleaks/releases/download/v8.30.0/gitleaks_8.30.0_linux_x64.tar.gz | tar -xz gitleaks
+          ./gitleaks git . --redact --no-banner
