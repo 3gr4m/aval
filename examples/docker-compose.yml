@@ -1,8 +1,13 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-# Quick start: Aval + Postgres on one machine.
+# Quick start: Aval + Postgres on one machine, with the stock Node image (no image to build).
 #
+#   npm ci && npm run build                  # once, on the host: produces dist/
 #   cp examples/.env.example examples/.env   # then fill it in (see docs/config.md)
-#   docker compose -f examples/docker-compose.yml --env-file examples/.env up --build
+#   docker compose -f examples/docker-compose.yml --env-file examples/.env up
+#
+# The repository is mounted read-only at /app; the container only runs dist/server.mjs (a single
+# bundled file, no node_modules at runtime). After pulling changes, rebuild and restart:
+#   npm ci && npm run build && docker compose -f examples/docker-compose.yml restart aval
 #
 # The PWA is at AVAL_PUBLIC_ORIGIN (http://localhost:8080 by default; passkeys need https
 # everywhere except localhost). Agents call the API on an internal host: here 127.0.0.1, e.g.
@@ -23,15 +28,26 @@ services:
       retries: 10
 
   aval:
-    build:
-      context: ..
-      dockerfile: Dockerfile
+    image: node:22-bookworm-slim
+    user: node
+    working_dir: /app
+    command: ["node", "dist/server.mjs"]
+    volumes:
+      - ..:/app:ro
     depends_on:
       db:
         condition: service_healthy
     ports:
       - "8080:8080"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://localhost:8080/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      start_period: 20s
+      retries: 3
     environment:
+      NODE_ENV: production
+      PORT: "8080"
       AVAL_DATABASE_URL: postgres://aval:${POSTGRES_PASSWORD}@db:5432/aval
       AVAL_PUBLIC_ORIGIN: ${AVAL_PUBLIC_ORIGIN:-http://localhost:8080}
       AVAL_INTERNAL_HOSTS: ${AVAL_INTERNAL_HOSTS:-127.0.0.1}

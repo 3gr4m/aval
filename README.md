@@ -33,12 +33,22 @@ action you approved.
 
 ## Quick start
 
-The fastest way to try it is Docker Compose with Postgres
-([examples/docker-compose.yml](examples/docker-compose.yml)):
+Aval is a plain Node.js app: build it with npm, run it with Node 22 next to a Postgres database.
 
 ```bash
+npm ci && npm run build      # typecheck, tests, PWA and server bundle into dist/
+node dist/server.mjs         # needs the environment below
+```
+
+`dist/` is self-contained (the server is a single bundled file, no `node_modules` at runtime), so
+deploying is copying `dist/` and `package.json` to the host. The fastest way to try it is the Docker
+Compose example with Postgres ([examples/docker-compose.yml](examples/docker-compose.yml)), which
+runs the stock `node:22` image over your build:
+
+```bash
+npm ci && npm run build
 cp examples/.env.example examples/.env     # fill it in
-docker compose -f examples/docker-compose.yml --env-file examples/.env up --build
+docker compose -f examples/docker-compose.yml --env-file examples/.env up
 ```
 
 Required environment (full reference in [docs/config.md](docs/config.md)):
@@ -55,9 +65,8 @@ Required environment (full reference in [docs/config.md](docs/config.md)):
 
 Then sign in to the PWA, enroll a passkey, and point an agent at the internal host.
 
-The [Dockerfile](Dockerfile) builds the server and PWA into one image (`node dist/server.mjs`). A
-Docker Swarm example with secrets and a CI workflow is in
-[examples/docker-swarm](examples/docker-swarm).
+A Docker Swarm example (stock Node image, the built `dist/` on a host directory, configuration in
+Docker secrets) is in [examples/docker-swarm](examples/docker-swarm).
 
 ## Agent side
 
