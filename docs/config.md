@@ -126,6 +126,36 @@ The per-address limits (`AVAL_OPEN_RATE_LIMIT`, `AVAL_NEW_PEOPLE_PER_IP_PER_DAY`
 routes) need `AVAL_CLIENT_IP_HEADER` behind a proxy; without it every client shares the proxy's
 address.
 
+**Stopping a person.** Add their `sub` to `AVAL_BLOCKED_SUBJECTS` and restart: their devices,
+passkey logins and agent keys stop at once (`403 subject_not_allowed`) and they cannot enroll
+again. Disabling the account at the identity provider is not enough on its own, because passkey
+login never asks the provider.
+
+**Your webhooks see everyone.** A destination without `origins` receives every person's requests
+(titles, comments, results), and with `include_action` their content too. Give `origins` to
+destinations meant for your own env credentials, and say in your privacy page what your receivers
+keep ([webhooks.md](webhooks.md)).
+
+### Checklist before opening sign-up
+
+1. Set the guards (they do nothing unset): `AVAL_MAX_PEOPLE`, `AVAL_NEW_PEOPLE_PER_DAY`,
+   `AVAL_NEW_PEOPLE_PER_IP_PER_DAY`, `AVAL_PERSON_REQUESTS_PER_HOUR`, `AVAL_MAX_KEYS_PER_PERSON`
+   (lower than the default 20) and `AVAL_RETENTION_DAYS`. With APNs, consider
+   `AVAL_PUSH_SHOW_TITLE=0`.
+2. Identity provider: require e-mail verification and turn on its bot protection for
+   self-registration; every account there can become an Aval person. If the provider needs a scope
+   to route new accounts to the right organization, set `AVAL_OIDC_EXTRA_SCOPES`.
+3. Edge: set `AVAL_CLIENT_IP_HEADER` to a header the edge overwrites, make the origin reachable only
+   through the edge, and add edge rate limits on `/api/login/*`, `/api/enroll/*`,
+   `/api/watch/enroll/*`, `/v2/*` and `/mcp` (Aval's own limits are in memory, per process, so they
+   multiply with replicas). Keep `/rs/*` hosts internal.
+4. Webhooks: `origins` on destinations meant for your env credentials, no `include_action` where
+   strangers' content would land.
+5. Pages: `AVAL_PAGES_DIR` with Terms and a Privacy Policy that names your webhook receivers, the
+   retention period, the 2-day address hashes of the sign-up limits and what account deletion
+   removes.
+6. Keep `AVAL_BLOCKED_SUBJECTS` at hand (see above) and watch the logs for slow notification rounds.
+
 ## Retention
 
 With `AVAL_RETENTION_DAYS=N`, the notification round (at most once an hour, one replica at a time,
@@ -145,7 +175,7 @@ Devices, passkeys and agent keys are kept: they go with account deletion or revo
 
 With `AVAL_PAGES_DIR`, `terms.md` and `privacy.md` in that directory (either or both) are served at
 `<AVAL_PUBLIC_ORIGIN>/terms` and `/privacy` as plain pages in the PWA's colors; an absent file is a
-404. The files are read on each request (edit them without a restart). The first `# heading`
+404. The files are read at most once a minute (edit them without a restart). The first `# heading`
 becomes the page title. Only a small Markdown subset is rendered: `#`/`##`/`###` headings,
 paragraphs, `-` and `1.` lists, `---`, `**bold**`, `*italics*`, `` `code` `` and links to `https:`,
 `http:`, `mailto:` or relative paths. Everything else, raw HTML included, is shown as text.

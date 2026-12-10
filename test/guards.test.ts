@@ -588,3 +588,23 @@ describe("devices per person", () => {
     expect((await w.as(bob)("GET", "/api/devices")).status).toBe(200) // the recently used one stays
   })
 })
+
+describe("operator pages", () => {
+  it("are read and rendered at most once per cache period", async () => {
+    const { mkdtempSync, writeFileSync } = await import("node:fs")
+    const { join } = await import("node:path")
+    const { tmpdir } = await import("node:os")
+    const { Hono } = await import("hono")
+    const { mountPages } = await import("../src/server/pages.js")
+    const dir = mkdtempSync(join(tmpdir(), "aval-pages-"))
+    writeFileSync(join(dir, "terms.md"), "# One")
+    const app = new Hono()
+    mountPages(app, { pagesDir: dir, basePath: "", cacheMs: 60_000 })
+    expect(await (await app.request("/terms")).text()).toContain("One")
+    writeFileSync(join(dir, "terms.md"), "# Two")
+    expect(await (await app.request("/terms")).text()).toContain("One")
+    const fresh = new Hono()
+    mountPages(fresh, { pagesDir: dir, basePath: "", cacheMs: 0 })
+    expect(await (await fresh.request("/terms")).text()).toContain("Two")
+  })
+})
