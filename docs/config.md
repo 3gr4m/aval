@@ -57,8 +57,10 @@ Every response carries `Content-Security-Policy` (`default-src 'self'`, scripts 
 only, no framing: `frame-ancestors 'none'`), `X-Content-Type-Options: nosniff`,
 `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY` and a restrictive `Permissions-Policy`.
 
-Each requester credential holds at most 20 long-poll calls (`wait`) at once; beyond that the call
-answers at once (`202` pending with `retry_after: 5`).
+Each requester credential holds at most 20 long-poll calls (`wait`) at once, and so do all agent
+keys of one person together; beyond that the call answers at once (`202` pending with
+`retry_after: 5`). A person keeps at most 20 live passkey devices (browsers, apps; watches apart):
+a new enrollment or passkey login retires the least recently used one.
 
 Push registrations: a device keeps its 2 newest Web Push subscriptions and 2 newest APNs tokens, a
 person 10 of each across devices; registering another drops the oldest. A registration the push

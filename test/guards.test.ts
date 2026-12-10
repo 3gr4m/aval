@@ -556,3 +556,35 @@ describe("upgrade: standing approvals from before credential ids", () => {
     expect(rows).toEqual([{ id: "S-1", credential_id: "ak_old" }, { id: "S-2", credential_id: "ak_gone" }, { id: "S-3", credential_id: "env:agent-one" }])
   })
 })
+
+describe("long-poll holds", () => {
+  it("a person's agent keys share one hold cap", async () => {
+    const w = await world({ maxHoldsPerClient: 2 })
+    const bob = await enroll(w.app, "bob")
+    const keys = [await newKey(w, bob, "k1"), await newKey(w, bob, "k2"), await newKey(w, bob, "k3")]
+    const ids: [string, string][] = []
+    for (const k of keys) for (let i = 0; i < 2; i++) ids.push([k.secret, (await call(w.app, "POST", "/v2/requests", { token: k.secret, body: job(`J ${i}`, { i, k: k.id }) })).body.id])
+    const t0 = Date.now()
+    const polls = ids.map(([secret, id]) => call(w.app, "GET", `/v2/requests/${id}?wait=1`, { token: secret }).then((r) => ({ r, ms: Date.now() - t0 })))
+    const out = await Promise.all(polls)
+    const held = out.filter((o) => o.ms >= 900).length
+    expect(held).toBe(2)
+    expect(out.filter((o) => o.r.body.retry_after === 5)).toHaveLength(4)
+  })
+})
+
+describe("devices per person", () => {
+  it("passkey logins keep at most MAX_DEVICES_PER_PERSON live devices; the least recently used go", async () => {
+    const { MAX_DEVICES_PER_PERSON } = await import("../src/server/app.js")
+    const w = await world()
+    const bob = await enroll(w.app, "bob")
+    expect((await w.as(bob)("GET", "/api/devices")).status).toBe(200) // bob's first device was just used
+    await w.db.query("UPDATE devices SET last_seen_at = now() + interval '1 hour' WHERE id = $1", [bob.deviceId])
+    for (let i = 0; i < MAX_DEVICES_PER_PERSON + 5; i++) {
+      const lo = await call(w.app, "POST", "/api/login/options", { body: {} })
+      expect((await call(w.app, "POST", "/api/login/verify", { body: { ticket: lo.body.ticket, response: bob.authn.get(lo.body.options.challenge) } })).status).toBe(200)
+    }
+    expect(await count(w, "SELECT count(*) AS n FROM devices WHERE subject = 'bob' AND revoked_at IS NULL")).toBe(MAX_DEVICES_PER_PERSON)
+    expect((await w.as(bob)("GET", "/api/devices")).status).toBe(200) // the recently used one stays
+  })
+})
