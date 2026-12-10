@@ -328,11 +328,11 @@ describe("person webhook events", () => {
 describe("extra OIDC scopes", () => {
   it("AVAL_OIDC_EXTRA_SCOPES is parsed, validated and served in /api/config", async () => {
     expect(extraScopes(undefined)).toEqual([])
-    expect(extraScopes("  urn:zitadel:iam:org:id:123   email openid ")).toEqual(["urn:zitadel:iam:org:id:123", "email"])
+    expect(extraScopes("  urn:example:org:id:123   email openid ")).toEqual(["urn:example:org:id:123", "email"])
     expect(() => extraScopes('a"b')).toThrow(/invalid scope/)
     expect(() => extraScopes("a\\b")).toThrow(/invalid scope/)
-    const w = await world({ oidc: { issuer: "https://z", clientId: "c", extraScopes: ["urn:zitadel:iam:org:id:123"] } })
-    expect((await call(w.app, "GET", "/api/config")).body.oidc).toEqual({ issuer: "https://z", client_id: "c", extra_scopes: ["urn:zitadel:iam:org:id:123"] })
+    const w = await world({ oidc: { issuer: "https://z", clientId: "c", extraScopes: ["urn:example:org:id:123"] } })
+    expect((await call(w.app, "GET", "/api/config")).body.oidc).toEqual({ issuer: "https://z", client_id: "c", extra_scopes: ["urn:example:org:id:123"] })
     expect((await call((await world()).app, "GET", "/api/config")).body.oidc.extra_scopes).toEqual([])
   })
 })
