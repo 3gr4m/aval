@@ -13,7 +13,8 @@ import { addressBucket, RateLimiter } from "../src/server/limits.js"
 import { Policy } from "../src/server/policy.js"
 import { createNotifier, MAX_PUSH_FAILURES, type PushPayload } from "../src/server/push.js"
 import { createEmitter } from "../src/server/webhooks.js"
-import { receiptSigner } from "../src/server/receipts.js"
+import { CALLBACK_NO_ANSWER_ATTEMPTS, createCallbackDeliverer } from "../src/server/callbacks.js"
+import { createReceipts, receiptSigner } from "../src/server/receipts.js"
 import { memoryDb } from "./helpers/pglite.js"
 import { SoftAuthenticator } from "./helpers/softauthn.js"
 
@@ -314,5 +315,61 @@ describe("push: bounded registrations and rounds", () => {
     await Promise.all([n.round(), n.round(), n.round()])
     expect(sends).toBe(10) // one round ran; the overlapping ones were skipped
     expect(Date.now() - t0).toBeLessThan(1000) // serial would take 1.5 s
+  })
+})
+
+describe("callbacks: bounded, fair delivery", () => {
+  const detail = JSON.stringify([{ type: "aval_action", tool: "t", input: {}, actions: ["execute"], locations: ["agent://k"], cwd: null, action_hash: "sha256:x" }])
+  async function setup(rows: { owner: string; url: string }[]) {
+    const db = await memoryDb()
+    await migrate(db)
+    const { privateKey } = await generateKeyPair("EdDSA", { extractable: true })
+    const signer = await receiptSigner({ ...(await exportJWK(privateKey)), kid: "t1" }, ORIGIN)
+    let i = 0
+    for (const r of rows) {
+      await db.query(
+        `INSERT INTO decisions (id, auth_req_id, client, origin, binding_message, authorization_details, urgency, risk, nonce, request_hash, state, expires_at, api_version, kind, callback_url, callback_secret, owner_subject, decided_at, created_at)
+         VALUES ($1,$2,'k','{}','t',$3,'normal','{}','n','h','denied', now() + interval '1 day', 2, 'action', $4, 'whsec_AAAA', $5, now(), now())`,
+        [`D-${i}`, `a${i}`, detail, r.url, r.owner],
+      )
+      await db.query("INSERT INTO callback_deliveries (id, decision_id, url, created_at) VALUES ($1,$2,$3, now() + make_interval(secs => $4))", [`m${i}`, `D-${i}`, r.url, i])
+      i++
+    }
+    return { db, receipts: createReceipts(db, signer) }
+  }
+
+  it("delivers in parallel and gives every owner a turn before anyone's second", async () => {
+    // 20 slow deliveries of one person queued first, then one of another person
+    const { db, receipts } = await setup([...Array.from({ length: 20 }, () => ({ owner: "mallory", url: "https://slow.test/cb" })), { owner: "bob", url: "https://bob.test/cb" }])
+    const urls: string[] = []
+    const slowFetch = (async (u: string) => { urls.push(String(u)); await new Promise((r) => setTimeout(r, 100)); return { ok: true, status: 200 } as Response }) as typeof fetch
+    const d = createCallbackDeliverer({ db, receipts, allowPrivate: true, fetchImpl: slowFetch })
+    const t0 = Date.now()
+    const ok = await d.deliverDue()
+    expect(Date.now() - t0).toBeLessThan(1000) // serial would be ≥ 2 s
+    expect(urls).toContain("https://bob.test/cb")
+    expect(urls.filter((u) => u.includes("slow")).length).toBeLessThanOrEqual(3)
+    expect(ok).toBe(urls.length)
+    // overlapping calls do nothing
+    const both = await Promise.all([d.deliverDue(), d.deliverDue()])
+    expect(both.filter((n) => n === 0).length).toBeGreaterThanOrEqual(1)
+  })
+
+  it("a destination that never answers is given up after a few attempts; one that answers keeps its retries", async () => {
+    const { db, receipts } = await setup([{ owner: "a", url: "https://silent.test/cb" }, { owner: "b", url: "https://busy.test/cb" }])
+    const f = (async (u: string) => {
+      if (String(u).includes("silent")) throw new Error("The operation was aborted due to timeout")
+      return { ok: false, status: 503 } as Response
+    }) as typeof fetch
+    const d = createCallbackDeliverer({ db, receipts, allowPrivate: true, fetchImpl: f })
+    for (let i = 0; i < CALLBACK_NO_ANSWER_ATTEMPTS; i++) {
+      await d.deliverDue()
+      await db.query("UPDATE callback_deliveries SET next_at = now() WHERE status = 'pending'")
+    }
+    const rows = (await db.query<{ url: string; status: string; attempts: number }>("SELECT url, status, attempts FROM callback_deliveries ORDER BY url")).rows
+    expect(rows).toEqual([
+      { url: "https://busy.test/cb", status: "pending", attempts: CALLBACK_NO_ANSWER_ATTEMPTS },
+      { url: "https://silent.test/cb", status: "dead", attempts: CALLBACK_NO_ANSWER_ATTEMPTS },
+    ])
   })
 })

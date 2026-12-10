@@ -15,7 +15,7 @@ import { request as httpRequest } from "node:http"
 import { BlockList, isIP } from "node:net"
 import type { Db } from "./db.js"
 import type { Receipts } from "./receipts.js"
-import { randomToken } from "./util.js"
+import { mapLimit, randomToken } from "./util.js"
 import { v2Result } from "./v2.js"
 import type { DecisionRow } from "./views.js"
 import { BACKOFF_S, sign } from "./webhooks.js"
@@ -118,67 +118,102 @@ export async function enqueueCallback(q: Db["query"], row: DecisionRow): Promise
   await q("INSERT INTO callback_deliveries (id, decision_id, url) VALUES ($1,$2,$3) ON CONFLICT (decision_id) DO NOTHING", [`msg_${randomToken(18)}`, row.id, row.callback_url])
 }
 
+/** Deliveries in flight at once, and per owner per round (one person's slow URLs cannot take every slot). */
+export const CALLBACK_CONCURRENCY = 10
+export const CALLBACK_PER_OWNER_PER_ROUND = 3
+/** Per attempt. */
+export const CALLBACK_TIMEOUT_MS = 5_000
+/** A destination that never answered (no HTTP status: timeout, refused, DNS) is given up after this many attempts. */
+export const CALLBACK_NO_ANSWER_ATTEMPTS = 3
+
 export function createCallbackDeliverer(opts: { db: Db; receipts: Receipts; allowPrivate: boolean; publicOrigin?: string; fetchImpl?: typeof fetch; timeoutMs?: number; resolve?: Resolver }) {
   const doFetch = opts.fetchImpl ?? pinnedPost(opts.allowPrivate)
   const { db } = opts
+  let running = false
+
+  /** One delivery attempt; true when delivered. */
+  async function deliver(d: { id: string; decision_id: string; url: string; body: string | null; attempts: number }): Promise<boolean> {
+    const row = (await db.query<DecisionRow>("SELECT * FROM decisions WHERE id = $1", [d.decision_id])).rows[0]
+    if (!row?.callback_secret) {
+      await db.query("UPDATE callback_deliveries SET status = 'dead', last_error = 'request or secret missing' WHERE id = $1", [d.id])
+      return false
+    }
+    let body = d.body
+    if (body === null) {
+      body = JSON.stringify(await v2Result(row, opts.receipts, opts.publicOrigin))
+      await db.query("UPDATE callback_deliveries SET body = $2 WHERE id = $1", [d.id, body])
+    }
+    let error: string | null = null
+    let answered = false
+    try {
+      await checkCallbackUrl(d.url, { allowPrivate: opts.allowPrivate, resolve: opts.resolve })
+    } catch (err) {
+      // a URL that stopped being acceptable never will be again: give up at once
+      await db.query("UPDATE callback_deliveries SET status = 'dead', attempts = attempts + 1, last_error = $2 WHERE id = $1", [d.id, (err as Error).message])
+      await db.query("INSERT INTO events (decision_id, kind, data) VALUES ($1, 'callback_dead', $2)", [d.decision_id, JSON.stringify({ error: (err as Error).message })])
+      return false
+    }
+    const ts = Math.floor(Date.now() / 1000)
+    try {
+      const res = await doFetch(d.url, {
+        method: "POST",
+        redirect: "manual", // a redirect could point anywhere (SSRF): treated as a failure
+        headers: { "content-type": "application/json", "user-agent": "Aval-Callbacks/1", "webhook-id": d.id, "webhook-timestamp": String(ts), "webhook-signature": sign(row.callback_secret, d.id, ts, body) },
+        body,
+        signal: AbortSignal.timeout(opts.timeoutMs ?? CALLBACK_TIMEOUT_MS),
+      })
+      answered = res.status > 0
+      if (!res.ok) error = `http ${res.status}`
+    } catch (err) {
+      error = (err as Error).message
+    }
+    if (!error) {
+      await db.query("UPDATE callback_deliveries SET status = 'delivered', delivered_at = now(), attempts = attempts + 1, last_error = NULL WHERE id = $1", [d.id])
+      await db.query("INSERT INTO events (decision_id, kind, data) VALUES ($1, 'callback_delivered', $2)", [d.decision_id, JSON.stringify({ attempts: d.attempts + 1 })])
+      return true
+    }
+    const wait = !answered && d.attempts + 1 >= CALLBACK_NO_ANSWER_ATTEMPTS ? undefined : BACKOFF_S[d.attempts]
+    if (wait === undefined) {
+      await db.query("UPDATE callback_deliveries SET status = 'dead', attempts = attempts + 1, last_error = $2 WHERE id = $1", [d.id, error])
+      await db.query("INSERT INTO events (decision_id, kind, data) VALUES ($1, 'callback_dead', $2)", [d.decision_id, JSON.stringify({ error })])
+    } else {
+      await db.query("UPDATE callback_deliveries SET attempts = attempts + 1, last_error = $2, next_at = now() + make_interval(secs => $3) WHERE id = $1", [d.id, error, wait])
+    }
+    return false
+  }
+
   return {
-    /** Delivers what is due. Safe with several replicas (SKIP LOCKED + 60 s lease), like the webhooks. */
+    /**
+     * Delivers what is due. Safe with several replicas (SKIP LOCKED + 60 s lease), like the webhooks.
+     * Claims round-robin per owner (fresh deliveries before retries, at most
+     * CALLBACK_PER_OWNER_PER_ROUND per owner) and delivers CALLBACK_CONCURRENCY at once. A call while
+     * the previous one still runs returns 0 at once.
+     */
     async deliverDue(limit = 20): Promise<number> {
-      const claimed = await db.query<{ id: string; decision_id: string; url: string; body: string | null; attempts: number }>(
-        `UPDATE callback_deliveries SET next_at = now() + interval '60 seconds'
-          WHERE id IN (SELECT id FROM callback_deliveries WHERE status = 'pending' AND next_at <= now() ORDER BY created_at LIMIT $1 FOR UPDATE SKIP LOCKED)
-          RETURNING id, decision_id, url, body, attempts`,
-        [limit],
-      )
-      let ok = 0
-      for (const d of claimed.rows) {
-        const row = (await db.query<DecisionRow>("SELECT * FROM decisions WHERE id = $1", [d.decision_id])).rows[0]
-        if (!row?.callback_secret) {
-          await db.query("UPDATE callback_deliveries SET status = 'dead', last_error = 'request or secret missing' WHERE id = $1", [d.id])
-          continue
-        }
-        let body = d.body
-        if (body === null) {
-          body = JSON.stringify(await v2Result(row, opts.receipts, opts.publicOrigin))
-          await db.query("UPDATE callback_deliveries SET body = $2 WHERE id = $1", [d.id, body])
-        }
-        let error: string | null = null
-        try {
-          await checkCallbackUrl(d.url, { allowPrivate: opts.allowPrivate, resolve: opts.resolve })
-        } catch (err) {
-          // a URL that stopped being acceptable never will be again: give up at once
-          await db.query("UPDATE callback_deliveries SET status = 'dead', attempts = attempts + 1, last_error = $2 WHERE id = $1", [d.id, (err as Error).message])
-          await db.query("INSERT INTO events (decision_id, kind, data) VALUES ($1, 'callback_dead', $2)", [d.decision_id, JSON.stringify({ error: (err as Error).message })])
-          continue
-        }
-        const ts = Math.floor(Date.now() / 1000)
-        try {
-          const res = await doFetch(d.url, {
-            method: "POST",
-            redirect: "manual", // a redirect could point anywhere (SSRF): treated as a failure
-            headers: { "content-type": "application/json", "user-agent": "Aval-Callbacks/1", "webhook-id": d.id, "webhook-timestamp": String(ts), "webhook-signature": sign(row.callback_secret, d.id, ts, body) },
-            body,
-            signal: AbortSignal.timeout(opts.timeoutMs ?? 10_000),
-          })
-          if (!res.ok) error = `http ${res.status}`
-        } catch (err) {
-          error = (err as Error).message
-        }
-        if (!error) {
-          ok++
-          await db.query("UPDATE callback_deliveries SET status = 'delivered', delivered_at = now(), attempts = attempts + 1, last_error = NULL WHERE id = $1", [d.id])
-          await db.query("INSERT INTO events (decision_id, kind, data) VALUES ($1, 'callback_delivered', $2)", [d.decision_id, JSON.stringify({ attempts: d.attempts + 1 })])
-          continue
-        }
-        const wait = BACKOFF_S[d.attempts]
-        if (wait === undefined) {
-          await db.query("UPDATE callback_deliveries SET status = 'dead', attempts = attempts + 1, last_error = $2 WHERE id = $1", [d.id, error])
-          await db.query("INSERT INTO events (decision_id, kind, data) VALUES ($1, 'callback_dead', $2)", [d.decision_id, JSON.stringify({ error })])
-        } else {
-          await db.query("UPDATE callback_deliveries SET attempts = attempts + 1, last_error = $2, next_at = now() + make_interval(secs => $3) WHERE id = $1", [d.id, error, wait])
-        }
+      if (running) return 0
+      running = true
+      try {
+        const due = await db.query<{ id: string }>(
+          `SELECT id FROM (
+             SELECT c.id, c.attempts, c.created_at,
+                    row_number() OVER (PARTITION BY coalesce(d.owner_subject, '') ORDER BY c.attempts, c.created_at) AS rn
+               FROM callback_deliveries c LEFT JOIN decisions d ON d.id = c.decision_id
+              WHERE c.status = 'pending' AND c.next_at <= now()
+           ) due WHERE rn <= $2 ORDER BY rn, attempts, created_at LIMIT $1`,
+          [limit, CALLBACK_PER_OWNER_PER_ROUND],
+        )
+        if (!due.rows.length) return 0
+        const claimed = await db.query<{ id: string; decision_id: string; url: string; body: string | null; attempts: number }>(
+          `UPDATE callback_deliveries SET next_at = now() + interval '60 seconds'
+            WHERE id IN (SELECT id FROM callback_deliveries WHERE id = ANY($1) AND status = 'pending' AND next_at <= now() FOR UPDATE SKIP LOCKED)
+            RETURNING id, decision_id, url, body, attempts`,
+          [due.rows.map((r) => r.id)],
+        )
+        const done = await mapLimit(claimed.rows, CALLBACK_CONCURRENCY, deliver, "callback")
+        return done.filter(Boolean).length
+      } finally {
+        running = false
       }
-      return ok
     },
   }
 }
