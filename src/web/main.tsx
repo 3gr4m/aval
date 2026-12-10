@@ -115,16 +115,16 @@ function Enroll({ config, error, onLogin }: { config: Config | null; error: stri
     <main class="pad">
       <img class="logo-big" src={href("/logo.png")} alt="" />
       <h1>Aval</h1>
-      <p>Decision center for your agents. This device is not enrolled yet.</p>
+      <p>Decision center for your agents.</p>
       {!standalone() && <p class="hint">On iPhone: Share → <b>Add to Home Screen</b>, then open it from the icon. Notifications only work this way.</p>}
       {err && <p class="error">{err}</p>}
-      <button class="primary" disabled={busy} onClick={login}>Sign in with your Aval passkey</button>
-      <p class="small">Already enrolled Aval somewhere else (e.g. the Home Screen app)? The same passkey signs you in here with one biometric check.</p>
-      <button disabled={!config || busy} onClick={async () => {
+      <button class="primary" disabled={!config || busy} onClick={async () => {
         setBusy(true)
         await startLogin(config!.oidc.issuer, config!.oidc.client_id)
-      }}>First enrollment (sign in with your account)</button>
-      <p class="small">You sign in with your account and create a passkey just for Aval. After that, each batch of decisions is signed with the device's biometrics.</p>
+      }}>Sign in</button>
+      <p class="small">Sign in with your account, as usual. Then you create a signing passkey on this device: it is only used to sign your approvals, with the device's biometrics.</p>
+      <button disabled={busy} onClick={login}>Use a signing passkey you already created</button>
+      <p class="small">Already set up Aval elsewhere (e.g. the Home Screen app) with a synced passkey? It connects this app or browser with one biometric check.</p>
     </main>
   )
 }
@@ -150,7 +150,7 @@ function Callback({ config, onDone }: { config: Config; onDone: (msg: string) =>
   const create = async () => {
     if (!enrollOpts) return
     try {
-      setStep("Creating the passkey…")
+      setStep("Creating the signing passkey…")
       const response = await startRegistration({ optionsJSON: enrollOpts.options })
       const name = native() ? "iPhone (app)" : /iPhone/.test(navigator.userAgent) ? "iPhone" : /Mac/.test(navigator.userAgent) ? "Mac" : "device"
       const r = await api<{ device_token: string; credential_id: string }>("/api/enroll/verify", { body: { ticket: enrollOpts.ticket, response, device_name: name }, auth: false })
@@ -183,16 +183,16 @@ function Callback({ config, onDone }: { config: Config; onDone: (msg: string) =>
   }
   return (
     <main class="pad">
-      <h1>Enrollment</h1>
+      <h1>Signing passkey</h1>
       {error ? <p class="error">{error}</p> : created ? (
         <>
-          <p>Passkey created. Confirm that it signs correctly (one more Face ID).</p>
-          <button class="primary" disabled={!proofOpts} onClick={prove}>Confirm passkey</button>
+          <p>Signing passkey created. Confirm that it signs correctly (one more Face ID).</p>
+          <button class="primary" disabled={!proofOpts} onClick={prove}>Confirm signing passkey</button>
         </>
       ) : idToken ? (
         <>
-          <p>Sign-in confirmed. Now create the Aval passkey on this device (Face ID).</p>
-          <button class="primary" disabled={!enrollOpts} onClick={create}>Create passkey</button>
+          <p>You are signed in. Now create your signing passkey on this device (Face ID). Aval uses it only to sign your approvals.</p>
+          <button class="primary" disabled={!enrollOpts} onClick={create}>Create signing passkey</button>
           <p class="small">{step}</p>
         </>
       ) : <p>{step}</p>}
@@ -345,6 +345,8 @@ function Settings({ config, onMsg }: { config: Config | null; onMsg: (m: string)
       </div>
       <Devices onMsg={onMsg} />
       <Standing onMsg={onMsg} />
+      <AgentKeys onMsg={onMsg} />
+      <DeleteAccount onMsg={onMsg} />
       <p class="small">Aval {config?.version ?? ""}</p>
     </main>
   )
@@ -409,6 +411,116 @@ function Standing({ onMsg }: { onMsg: (m: string) => void }) {
           <button class="deny" onClick={() => void revoke(s)}>Revoke</button>
         </div>
       ))}
+    </>
+  )
+}
+
+interface AgentKeyRow { id: string; name: string; created_at: string; last_used_at: string | null }
+interface AgentKeyList { keys: AgentKeyRow[]; agent_base_url: string | null; mcp_url: string | null }
+interface NewAgentKey { id: string; name: string; secret: string; agent_base_url: string | null; mcp_url: string | null }
+
+/** Settings → Agent keys: credentials for your agents (requests opened with them come to you). The secret is shown once. */
+function AgentKeys({ onMsg }: { onMsg: (m: string) => void }) {
+  const [list, setList] = useState<AgentKeyList | null>(null)
+  const [name, setName] = useState("")
+  const [created, setCreated] = useState<NewAgentKey | null>(null)
+  const [busy, setBusy] = useState(false)
+  const load = () => api<AgentKeyList>("/api/agent-keys").then(setList).catch(() => setList(null))
+  useEffect(() => void load(), [])
+  const create = async () => {
+    setBusy(true)
+    try {
+      setCreated(await api<NewAgentKey>("/api/agent-keys", { body: { name: name.trim().toLowerCase() } }))
+      setName("")
+      await load()
+    } catch (e) {
+      onMsg(String((e as Error).message ?? e))
+    } finally {
+      setBusy(false)
+    }
+  }
+  const revoke = async (k: AgentKeyRow) => {
+    if (!confirm(`Revoke the key "${k.name}"? Agents using it stop at once.`)) return
+    try {
+      await api(`/api/agent-keys/${k.id}/revoke`, { body: {} })
+      onMsg("Agent key revoked.")
+    } catch (e) {
+      onMsg(String((e as Error).message ?? e))
+    }
+    await load()
+  }
+  const mcpSnippet = (k: NewAgentKey) =>
+    JSON.stringify({ mcpServers: { aval: { type: "http", url: k.mcp_url, headers: { Authorization: `Bearer ${k.secret}` } } } }, null, 2)
+  return (
+    <>
+      <h2>Agent keys</h2>
+      <p class="small">Give a key to an agent (MCP or the HTTP API): the requests it opens come to you.</p>
+      {list === null && <p class="small">Offline: the list appears when you are connected.</p>}
+      {list?.keys.map((k) => (
+        <div key={k.id} class="row device">
+          <span class="grow">
+            <b>{k.name}</b>
+            <br />
+            <span class="small">since {new Date(k.created_at).toLocaleDateString(undefined)}{k.last_used_at ? ` · used ${relTime(k.last_used_at)}` : " · never used"}</span>
+          </span>
+          <button class="deny" onClick={() => void revoke(k)}>Revoke</button>
+        </div>
+      ))}
+      {created && (
+        <div class="key-once">
+          <p><b>{created.name}</b>: copy the key now, it is not shown again.</p>
+          <textarea readOnly rows={2} value={created.secret} onFocus={(e) => (e.currentTarget as HTMLTextAreaElement).select()} />
+          {created.agent_base_url && <p class="small">API: <span class="mono">{created.agent_base_url}/v2/requests</span> with <span class="mono">Authorization: Bearer &lt;key&gt;</span></p>}
+          {created.mcp_url && <>
+            <p class="small">MCP configuration:</p>
+            <textarea readOnly rows={9} value={mcpSnippet(created)} onFocus={(e) => (e.currentTarget as HTMLTextAreaElement).select()} />
+          </>}
+          <div class="actions"><button onClick={() => setCreated(null)}>Done</button></div>
+        </div>
+      )}
+      <div class="actions">
+        <input class="other" placeholder="Key name (e.g. laptop)" maxLength={40} value={name} onInput={(e) => setName((e.currentTarget as HTMLInputElement).value)} />
+        <button disabled={busy || !name.trim()} onClick={() => void create()}>Create key</button>
+      </div>
+    </>
+  )
+}
+
+/** Settings → Delete account: everything of yours on this Aval (devices, passkeys, keys, requests). One passkey check confirms. */
+function DeleteAccount({ onMsg }: { onMsg: (m: string) => void }) {
+  // Options are fetched before the confirming tap: WebAuthn must be called right from the gesture.
+  const [opts, setOpts] = useState<Options | null>(null)
+  const prepare = async () => {
+    if (!confirm("Delete your account on this Aval? Your devices, signing passkeys, agent keys and requests are deleted. This cannot be undone.")) return
+    try {
+      setOpts(await api<Options>("/api/me/delete/options", { body: {} }))
+    } catch (e) {
+      onMsg(String((e as Error).message ?? e))
+    }
+  }
+  const confirmDelete = async () => {
+    try {
+      const webauthn = await startAuthentication({ optionsJSON: opts!.options })
+      await api("/api/me/delete", { body: { ticket: opts!.ticket, webauthn } })
+      for (const s of ["kv", "inbox", "drafts", "outbox"] as const) await idb.clear(s)
+      location.assign(href("/"))
+    } catch (e) {
+      setOpts(null)
+      onMsg(e instanceof ApiError ? e.message : authnError(e))
+    }
+  }
+  return (
+    <>
+      <h2>Account</h2>
+      {opts ? (
+        <div class="actions">
+          <button class="deny" onClick={() => void confirmDelete()}>Confirm with your passkey</button>
+          <button onClick={() => setOpts(null)}>Cancel</button>
+        </div>
+      ) : (
+        <div class="actions"><button class="deny" onClick={() => void prepare()}>Delete account</button></div>
+      )}
+      <p class="small">Deletes your data on this Aval. Your sign-in account itself is managed by your identity provider.</p>
     </>
   )
 }

@@ -413,8 +413,8 @@ describe("agent routes exposure", () => {
     const w = await world({ agentRoutes: "public", agentRateLimit: 3, clientIpHeader: "x-real-ip" })
     const k = await newKey(w, w.alice, "laptop")
     expect((await w.as(w.alice)("GET", "/api/agent-keys")).body.agent_base_url).toBe(ORIGIN)
-    const pub = (token: string, ip: string) =>
-      w.app.request("/v2/requests", { headers: { host: RP, authorization: `Bearer ${token}`, "x-real-ip": ip } }).then((r) => r.status)
+    const pub = async (token: string, ip: string) =>
+      (await w.app.request("/v2/requests", { headers: { host: RP, authorization: `Bearer ${token}`, "x-real-ip": ip } })).status
     expect(await pub(k.secret, "10.0.0.1")).toBe(200)
     expect(await pub(k.secret, "10.0.0.1")).toBe(200)
     expect(await pub(k.secret, "10.0.0.1")).toBe(200)

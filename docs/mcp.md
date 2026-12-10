@@ -9,10 +9,10 @@ receipts and result object.
 
 | | |
 |---|---|
-| URL | `https://<an AVAL_INTERNAL_HOSTS host>/mcp` |
+| URL | `https://<an AVAL_INTERNAL_HOSTS host>/mcp` (or `<AVAL_PUBLIC_ORIGIN>/mcp` with `AVAL_AGENT_ROUTES=public`) |
 | Transport | Streamable HTTP, **stateless** (no session id; `POST` only, `GET`/`DELETE` answer 405) |
-| Auth | `Authorization: Bearer <secret>`: the requester credential of the API v2 (`AVAL_CLIENT_SECRET_<NAME>`, see [config.md](config.md)) |
-| Host rule | like `/v2/*`: only on the hosts in `AVAL_INTERNAL_HOSTS` (404 elsewhere) |
+| Auth | `Authorization: Bearer <secret>`: the requester credential of the API v2 (`AVAL_CLIENT_SECRET_<NAME>`, or an agent key `avk_…` created in the PWA Settings; see [config.md](config.md)). Requests belong to the credential's owner |
+| Host rule | like `/v2/*`: on the hosts in `AVAL_INTERNAL_HOSTS` (404 elsewhere), and on the public origin with `AVAL_AGENT_ROUTES=public` |
 
 Missing or wrong secret: `401`. The instance policy applies (`can_open`, `per_hour`, `max_pending`),
 and a requester only sees its own requests.

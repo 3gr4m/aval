@@ -103,3 +103,6 @@ main.with-bar { padding-bottom: calc(env(safe-area-inset-bottom) + 90px); }
 .row.device button { flex: none; padding: 6px 12px; }
 .brand .logo { width: 22px; height: 22px; vertical-align: -5px; margin-right: 6px; }
 .logo-big { width: 72px; height: 72px; display: block; margin: 8px 0 4px; }
+.key-once { margin: 8px 0; padding: 10px; border: 1px solid var(--line); border-radius: 8px; }
+.key-once textarea { word-break: break-all; }
+.actions input.other { flex: 1; margin-top: 0; }

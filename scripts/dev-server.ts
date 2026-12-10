@@ -22,7 +22,7 @@ await migrate(db)
 const { privateKey } = await generateKeyPair("EdDSA", { extractable: true })
 const app = createApp({
   db,
-  cfg: { publicOrigin: ORIGIN, rpId: "localhost", internalHosts: ["127.0.0.1"], clients: new Map([["agent-dev", "dev"]]), oidc: { issuer: `${HOST}/fake-oidc`, clientId: "dev" }, vapidPublicKey: null, version: "dev" },
+  cfg: { publicOrigin: ORIGIN, rpId: "localhost", internalHosts: ["127.0.0.1"], clients: new Map([["agent-dev", "dev"]]), defaultOwner: "approver-dev", agentBaseUrl: `http://127.0.0.1:${PORT}${BASE}`, oidc: { issuer: `${HOST}/fake-oidc`, clientId: "dev" }, vapidPublicKey: null, version: "dev" },
   signer: await receiptSigner({ ...(await exportJWK(privateKey)), kid: "dev" }, ORIGIN),
   identity: { verify: async () => ({ subject: "approver-dev", name: "Approver (dev)" }) },
   push: { kick() {}, sendToDevice: async () => 0, allowedEndpoint: () => true },

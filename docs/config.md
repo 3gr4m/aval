@@ -11,12 +11,12 @@ local setup see [examples/docker-compose.yml](../examples/docker-compose.yml).
 |---|---|
 | `AVAL_DATABASE_URL` | Postgres (`postgres://…`). The schema is applied at boot (idempotent). |
 | `AVAL_PUBLIC_ORIGIN` | Public origin of the PWA (`https://aval.example.com`), optionally with a path (`https://aval.example.com/a/acme`, see [Running under a path](#running-under-a-path)). Also the `iss` of the receipts and the base of the links in webhooks, callbacks and results (`url`). |
-| `AVAL_INTERNAL_HOSTS` | Hosts (comma-separated) that may call the agent routes (`/v2/*`, `/mcp`) and the resource server routes (`/rs/*`). Any other `Host` gets 404 there. Use a name only reachable on the private network. |
+| `AVAL_INTERNAL_HOSTS` | Hosts (comma-separated) that may call the agent routes (`/v2/*`, `/mcp`) and the resource server routes (`/rs/*`). Any other `Host` gets 404 there (the agent routes too, unless `AVAL_AGENT_ROUTES=public`). Use a name only reachable on the private network. May be empty with `AVAL_AGENT_ROUTES=public` (then there is no `/rs/*`). |
 | `AVAL_RECEIPT_KEY` | Ed25519 private JWK (`{"kty":"OKP","crv":"Ed25519","d":…,"x":…,"kid":…}`) that signs the receipts. The public key is served at `/.well-known/aval-jwks.json`. |
 | `AVAL_OIDC_ISSUER` | OIDC issuer that authorizes **device enrollment** (keys from the discovery `jwks_uri`). The id_token must be signed with an asymmetric algorithm and carry the `nonce` the PWA sent with that login. |
 | `AVAL_OIDC_CLIENT_ID` | Public (PKCE) client of the PWA at that issuer. Redirect: `<AVAL_PUBLIC_ORIGIN>/signin`. |
-| `AVAL_ALLOWED_SUBJECTS` | `sub` values (comma-separated) of the approvers: who may enroll a device and keep using it. Every call with a device token and every passkey login checks the subject against this list, so removing a subject stops their devices, watches and passkeys at once (`403 subject_not_allowed`; their rows stay until revoked). All listed subjects are interchangeable approvers: each one sees, approves and denies every request and manages every standing approval; the receipt's `sub` records who signed. |
-| `AVAL_CLIENT_SECRET_<NAME>` | One per requester (agent/daemon) or resource server. `<NAME>` becomes the client name in lowercase, with `_` → `-`. |
+| `AVAL_ALLOWED_SUBJECTS` | `sub` values (comma-separated) of the people who may use the instance: who may enroll a device and keep using it. Required unless `AVAL_OPEN_SIGNUP=true`. Every call with a device token, every passkey login and every call with a PWA-created agent key checks the subject against this list, so removing a subject stops their devices, watches, passkeys and agent keys at once (`403 subject_not_allowed`; their rows stay until revoked). Each person sees only their own requests (see [People and ownership](#people-and-ownership)). |
+| `AVAL_CLIENT_SECRET_<NAME>` | Optional. One per requester (agent/daemon) or resource server. `<NAME>` becomes the client name in lowercase, with `_` → `-`. These credentials belong to the default owner (`AVAL_DEFAULT_OWNER`). |
 
 ## Optional
 
@@ -37,6 +37,11 @@ local setup see [examples/docker-compose.yml](../examples/docker-compose.yml).
 | `AVAL_OPEN_RATE_LIMIT` | `30` | Calls per minute per client address to the routes anyone can call that create tickets: `POST /api/login/options`, `/api/enroll/options`, `/api/watch/enroll/start`. Over it: `429 slow_down` with `Retry-After`. In memory, per process. Live watch enrollments are also capped at 3 per address (200 in all). Expired login/enrollment tickets and watch enrollments are purged on those routes and every 10 minutes. |
 | `AVAL_MAX_BODY_BYTES` | `262144` (256 KiB) | Largest request body on every route (`/api/*`, `/v2/*`, `/mcp`, `/rs/*`); larger is `413 payload_too_large` before the body is read. Keep a matching limit at the edge. |
 | `AVAL_CSP_CONNECT_SRC` | — | Extra origins (space- or comma-separated) the PWA may `fetch`, added to the `Content-Security-Policy` `connect-src` (which already has the instance and the origin of `AVAL_OIDC_ISSUER`). Needed when the provider's token endpoint is on another origin than the issuer. |
+| `AVAL_DEFAULT_OWNER` | the only subject of `AVAL_ALLOWED_SUBJECTS` | OIDC `sub` that owns the `AVAL_CLIENT_SECRET_<NAME>` credentials (requests they open, receipts resource servers consume) and the rows from before ownership existed. Required when there are env credentials and `AVAL_ALLOWED_SUBJECTS` does not have exactly one subject (the server refuses to start otherwise). |
+| `AVAL_OPEN_SIGNUP` | — | `true` lets any subject of `AVAL_OIDC_ISSUER` sign in and create a signing passkey (a hosted service). `AVAL_ALLOWED_SUBJECTS` is then not checked. |
+| `AVAL_AGENT_ROUTES` | `internal` | `public` also serves `/v2/*` and `/mcp` on the public host, with the limits of `AVAL_AGENT_RATE_LIMIT` and `AVAL_MAX_BODY_BYTES`. `/rs/*` stays on the internal hosts. Calls on the internal hosts are not rate limited. |
+| `AVAL_AGENT_RATE_LIMIT` | `120` | With `AVAL_AGENT_ROUTES=public`: calls per minute per client address (see `AVAL_CLIENT_IP_HEADER`) and per credential on the public host. Over it: `429 slow_down` with `Retry-After`. In memory, per process. |
+| `AVAL_AGENT_BASE_URL` | `AVAL_PUBLIC_ORIGIN` with public agent routes, else `https://<first internal host><path>` | Base URL shown with a new agent key in the PWA (API and MCP config). |
 | `AVAL_PUSH_SHOW_TITLE` | `1` | `0` sends push notifications without request titles or requester names ("N decisions are waiting for you."; the nudge says "Open to decide."). APNs payloads reach Apple in clear; Web Push is end-to-end encrypted either way. |
 
 Every response carries `Content-Security-Policy` (`default-src 'self'`, scripts from the instance
@@ -47,6 +52,32 @@ Each requester credential holds at most 20 long-poll calls (`wait`) at once; bey
 answers at once (`202` pending with `retry_after: 5`).
 
 `AVAL_ESCALATE_AFTER_S` (v1) is no longer read.
+
+## People and ownership
+
+One instance can serve several people. A person is an OIDC subject (`sub`) of `AVAL_OIDC_ISSUER`:
+they sign in with whatever the provider offers (password, passkey…), then create a signing passkey
+on the device. The signing passkey (or an enrolled watch key) is only needed to sign approvals.
+
+1. Every request belongs to one person. A request opened with an agent credential belongs to that
+   credential's owner; standing approvals, callbacks, webhook deliveries and receipts (`owner` claim)
+   follow the request.
+2. A device only sees and acts on its person's requests, devices, standing approvals, agent keys and
+   watch enrollments; pushes go to the owner's devices only, with their own digest.
+3. Agent credentials: `AVAL_CLIENT_SECRET_<NAME>` belong to `AVAL_DEFAULT_OWNER`. People create
+   their own in the PWA (Settings → Agent keys, `GET/POST /api/agent-keys`,
+   `POST /api/agent-keys/:id/revoke`): an `avk_…` secret shown once, stored as its sha256, at most 20
+   live per person, named `a-z0-9-` (names of env credentials, `AVAL_POLICY` clients, resource
+   servers and webhook origins are reserved). They use the `default_client` limits of `AVAL_POLICY`.
+4. Account deletion: `POST /api/me/delete/options` then `POST /api/me/delete` with a fresh assertion
+   of the person's passkey deletes their devices, passkeys, agent keys, requests (with receipts,
+   events, standing approvals and pending deliveries). The account at the identity provider is not
+   Aval's: the operator's integration deletes it.
+
+**Upgrading an existing instance:** nothing to change when `AVAL_ALLOWED_SUBJECTS` has one subject:
+that subject owns the env credentials and the boot migration gives every existing request and
+standing approval to them (idempotent). With several subjects, set `AVAL_DEFAULT_OWNER`; before
+ownership they shared one inbox, now each sees only their own requests.
 
 ## Running under a path
 
