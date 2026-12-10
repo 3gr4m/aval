@@ -58,3 +58,24 @@ export function stripBase(path: string, base: string): string {
   if (path === base) return "/"
   return path.startsWith(`${base}/`) ? path.slice(base.length) : path
 }
+
+/**
+ * Runs `fn` over `items` with at most `limit` running at once; results in input order. A rejection is
+ * logged and leaves `undefined` in its place (one bad item never stops the others).
+ */
+export async function mapLimit<T, R>(items: readonly T[], limit: number, fn: (item: T) => Promise<R>, label = "task"): Promise<(R | undefined)[]> {
+  const out: (R | undefined)[] = new Array(items.length)
+  let next = 0
+  const worker = async () => {
+    while (next < items.length) {
+      const i = next++
+      try {
+        out[i] = await fn(items[i]!)
+      } catch (err) {
+        console.error(`${label}:`, (err as Error).message)
+      }
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(Math.max(limit, 1), items.length) }, worker))
+  return out
+}
