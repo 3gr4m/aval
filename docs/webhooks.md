@@ -28,8 +28,8 @@ request's result with its receipt): see [api-v2.md](api-v2.md#callbacks).
 | `id` | Name of the destination (shows up in the logs). |
 | `url` | Where the `POST` goes. Recommended: an address only reachable on the private network. |
 | `secret` or `secret_env` | HMAC secret. Format `whsec_<base64>` (Standard Webhooks) or plain text. Prefer `secret_env` (the name of another env var), so the secret is not repeated inside the JSON. |
-| `events` | Which events. Absent = all. `decision.escalated` (removed with the v1 API) is accepted and ignored. |
-| `origins` | Only requests from these clients. Absent = all. |
+| `events` | Which events. Absent = every `decision.*` and `batch.decided` event; the [person events](#person-events) only go to destinations that list them. `decision.escalated` (removed with the v1 API) is accepted and ignored. |
+| `origins` | Only requests from these clients. Absent = all. Person events are not filtered by it. |
 | `include_action` | Includes `authorization_details` (tool, input, content…) in the payload. Default `false`: the payload carries only the summary (`binding_message`). |
 
 ## Delivery
@@ -77,6 +77,29 @@ Body: `{"type": "<event>", "timestamp": "<ISO>", "data": {…}}`.
 `decided_via`: `passkey`, `watch`, `device` (denied without signing) or `standing`. Requests decided
 through the removed v1 API may carry other values (e.g. `voice`). Removed with the v1 API: the
 `decision.escalated` event and the `urgency` and `risk` fields of `decision`.
+
+## Person events
+
+For instances with open sign-up: they let the operator's identity provider follow Aval. They carry
+the person's OIDC subject and a timestamp, nothing else. Only destinations that list them in
+`events` receive them.
+
+| Event | When | `data` |
+|---|---|---|
+| `person.created` | a subject enrolled their first device (sign-up) | `{subject, created_at}` |
+| `person.deleted` | a person completed account deletion (`POST /api/me/delete`); everything of theirs on the instance is gone | `{subject, deleted_at}` |
+
+```json
+{"type": "person.deleted", "timestamp": "2026-12-10T12:00:00.000Z", "data": {"subject": "248289761001", "deleted_at": "2026-12-10T12:00:00.000Z"}}
+```
+
+On `person.deleted`, delete (or flag) the identity at the provider if your terms say an Aval account
+deletion closes the account. Signing in again later is a new sign-up (`person.created`). The event
+is queued in the same transaction as the deletion.
+
+```json
+[{ "id": "idp-sync", "url": "http://idp-sync:8080/aval", "secret_env": "AVAL_WEBHOOK_SECRET_IDP", "events": ["person.created", "person.deleted"] }]
+```
 
 ## Verification (Node)
 

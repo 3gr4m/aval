@@ -20,6 +20,8 @@ interface Config {
   origin: string
   oidc: { issuer: string; client_id: string }
   vapid_public_key: string | null
+  /** Operator pages (AVAL_PAGES_DIR): absolute URL, or null when absent. */
+  pages?: { terms: string | null; privacy: string | null }
 }
 
 const OPEN = ["pending", "delivered"]
@@ -90,6 +92,13 @@ function useLoginOptions(enabled = true): Options | null {
 
 // ───────────────────────────── screens ─────────────────────────────
 
+/** Links to the operator's Terms and Privacy Policy (only the ones the instance has). */
+function PageLinks({ config }: { config: Config | null }) {
+  const links = [config?.pages?.terms && { url: config.pages.terms, label: "Terms" }, config?.pages?.privacy && { url: config.pages.privacy, label: "Privacy Policy" }].filter(Boolean) as { url: string; label: string }[]
+  return <>{links.flatMap((l, i) => [i > 0 ? " and " : null, <a key={l.label} href={l.url} target="_blank" rel="noopener">{l.label}</a>])}</>
+}
+const hasPages = (config: Config | null) => !!(config?.pages?.terms || config?.pages?.privacy)
+
 function Enroll({ config, error, onLogin }: { config: Config | null; error: string | null; onLogin: () => void }) {
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState<string | null>(error)
@@ -125,6 +134,7 @@ function Enroll({ config, error, onLogin }: { config: Config | null; error: stri
       <p class="small">Sign in with your account, as usual. Then you create a signing passkey on this device: it is only used to sign your approvals, with the device's biometrics.</p>
       <button disabled={busy} onClick={login}>Use a signing passkey you already created</button>
       <p class="small">Already set up Aval elsewhere (e.g. the Home Screen app) with a synced passkey? It connects this app or browser with one biometric check.</p>
+      {hasPages(config) && <p class="small legal">By continuing you agree to the <PageLinks config={config} />.</p>}
     </main>
   )
 }
@@ -347,6 +357,7 @@ function Settings({ config, onMsg }: { config: Config | null; onMsg: (m: string)
       <Standing onMsg={onMsg} />
       <AgentKeys onMsg={onMsg} />
       <DeleteAccount onMsg={onMsg} />
+      {hasPages(config) && <p class="small legal"><PageLinks config={config} /></p>}
       <p class="small">Aval {config?.version ?? ""}</p>
     </main>
   )

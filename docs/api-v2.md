@@ -15,7 +15,9 @@ its CLI were removed: see [Removed in this version](#removed-in-this-version).
 instance, or an agent key (`avk_…`) a person created in the PWA (see [config.md](config.md)).
 `/v2/*` answers on the hosts in `AVAL_INTERNAL_HOSTS` (404 elsewhere), like `/mcp` and `/rs/*`;
 with `AVAL_AGENT_ROUTES=public` also on the public origin, rate limited per address and per
-credential. The instance policy applies (`can_open`, `per_hour`, `max_pending`).
+credential. The instance policy applies (`can_open`, `per_hour`, `max_pending`), and, when set,
+`AVAL_PERSON_REQUESTS_PER_HOUR` (all of a person's credentials together; `429 slow_down` with
+`retry_after`).
 
 **Ownership.** Every request belongs to one person, the owner of the credential that opened it
 (env credentials: `AVAL_DEFAULT_OWNER`; agent keys: whoever created them). Only that person's

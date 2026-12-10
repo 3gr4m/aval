@@ -106,3 +106,4 @@ main.with-bar { padding-bottom: calc(env(safe-area-inset-bottom) + 90px); }
 .key-once { margin: 8px 0; padding: 10px; border: 1px solid var(--line); border-radius: 8px; }
 .key-once textarea { word-break: break-all; }
 .actions input.other { flex: 1; margin-top: 0; }
+.legal { margin-top: 18px; }

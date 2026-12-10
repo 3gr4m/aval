@@ -42,6 +42,13 @@ local setup see [examples/docker-compose.yml](../examples/docker-compose.yml).
 | `AVAL_AGENT_ROUTES` | `internal` | `public` also serves `/v2/*` and `/mcp` on the public host, with the limits of `AVAL_AGENT_RATE_LIMIT` and `AVAL_MAX_BODY_BYTES`. `/rs/*` stays on the internal hosts. Calls on the internal hosts are not rate limited. |
 | `AVAL_AGENT_RATE_LIMIT` | `120` | With `AVAL_AGENT_ROUTES=public`: calls per minute per client address (see `AVAL_CLIENT_IP_HEADER`) and per credential on the public host. Over it: `429 slow_down` with `Retry-After`. In memory, per process. |
 | `AVAL_AGENT_BASE_URL` | `AVAL_PUBLIC_ORIGIN` with public agent routes, else `https://<first internal host><path>` | Base URL shown with a new agent key in the PWA (API and MCP config). |
+| `AVAL_MAX_PEOPLE` | — (no limit) | People the instance accepts in all (subjects with a device; revoking every device does not free a place, deleting the account does). Then a new person gets `403 signup_closed` ("Sign-up is temporarily closed"); existing people keep adding devices. See [Opening sign-up](#opening-sign-up). |
+| `AVAL_NEW_PEOPLE_PER_DAY` | — (no limit) | New people (first device enrollment of a subject) per UTC day, in all. Over it: `429 signup_closed` ("Sign-up is temporarily closed") with `Retry-After` until the next UTC day. |
+| `AVAL_NEW_PEOPLE_PER_IP_PER_DAY` | — (no limit) | New people per client address (see `AVAL_CLIENT_IP_HEADER`) per UTC day. Over it: `429 signup_limited` ("Too many new accounts from this network today") with `Retry-After`. |
+| `AVAL_PERSON_REQUESTS_PER_HOUR` | — (no limit) | Requests one person may open per rolling hour, across all their agent keys (and, for the default owner, the env credentials). Counted in the database, so it holds across replicas. Requests a standing approval answers at once neither count nor get refused. Over it: `429 slow_down` with `retry_after` (body) and `Retry-After` (header), in seconds. Applies on top of the per-credential `per_hour` of `AVAL_POLICY`. |
+| `AVAL_MAX_KEYS_PER_PERSON` | `20` | Live agent keys one person may hold (Settings → Agent keys). Over it: `429 slow_down`. |
+| `AVAL_RETENTION_DAYS` | — (keep forever) | Days finished requests are kept. See [Retention](#retention). |
+| `AVAL_PAGES_DIR` | — | Directory with the operator's `terms.md` and `privacy.md` (either or both). See [Terms and Privacy pages](#terms-and-privacy-pages). |
 | `AVAL_PUSH_SHOW_TITLE` | `1` | `0` sends push notifications without request titles or requester names ("N decisions are waiting for you."; the nudge says "Open to decide."). APNs payloads reach Apple in clear; Web Push is end-to-end encrypted either way. |
 
 Every response carries `Content-Security-Policy` (`default-src 'self'`, scripts from the instance
@@ -67,17 +74,73 @@ on the device. The signing passkey (or an enrolled watch key) is only needed to 
 3. Agent credentials: `AVAL_CLIENT_SECRET_<NAME>` belong to `AVAL_DEFAULT_OWNER`. People create
    their own in the PWA (Settings → Agent keys, `GET/POST /api/agent-keys`,
    `POST /api/agent-keys/:id/revoke`): an `avk_…` secret shown once, stored as its sha256, at most 20
-   live per person, named `a-z0-9-` (names of env credentials, `AVAL_POLICY` clients, resource
+   live per person (`AVAL_MAX_KEYS_PER_PERSON`), named `a-z0-9-` (names of env credentials, `AVAL_POLICY` clients, resource
    servers and webhook origins are reserved). They use the `default_client` limits of `AVAL_POLICY`.
 4. Account deletion: `POST /api/me/delete/options` then `POST /api/me/delete` with a fresh assertion
    of the person's passkey deletes their devices, passkeys, agent keys, requests (with receipts,
    events, standing approvals and pending deliveries). The account at the identity provider is not
-   Aval's: the operator's integration deletes it.
+   Aval's: the operator's integration deletes it, prompted by the `person.deleted` webhook
+   ([webhooks.md](webhooks.md#person-events)).
 
 **Upgrading an existing instance:** nothing to change when `AVAL_ALLOWED_SUBJECTS` has one subject:
 that subject owns the env credentials and the boot migration gives every existing request and
 standing approval to them (idempotent). With several subjects, set `AVAL_DEFAULT_OWNER`; before
 ownership they shared one inbox, now each sees only their own requests.
+
+## Opening sign-up
+
+`AVAL_OPEN_SIGNUP=true` lets anyone with an account at the issuer use the instance. These guards
+are each optional and change nothing until set:
+
+1. **People.** A person is a subject with a device; a new person is a subject's first device
+   enrollment. `AVAL_MAX_PEOPLE` caps people in all, `AVAL_NEW_PEOPLE_PER_DAY` and
+   `AVAL_NEW_PEOPLE_PER_IP_PER_DAY` cap new people per UTC day (in all and per client address).
+   The PWA checks right after sign-in (`POST /api/enroll/options`), before a passkey is created, and
+   the enrollment (`POST /api/enroll/verify`) checks again, one at a time across replicas. The PWA
+   shows "Sign-up is temporarily closed" or "Too many new accounts from this network today". The
+   daily counts keep only a timestamp and a sha256 of the client address (no subject), for 2 days;
+   nothing is recorded unless a daily limit is set.
+2. **Requests.** `AVAL_PERSON_REQUESTS_PER_HOUR` caps what one person's agents open per hour, all
+   keys together; `AVAL_MAX_KEYS_PER_PERSON` caps their keys.
+3. **Data.** `AVAL_RETENTION_DAYS` deletes finished requests after N days ([Retention](#retention));
+   account deletion is in Settings ([People and ownership](#people-and-ownership)).
+4. **Your terms.** `AVAL_PAGES_DIR` serves your Terms and Privacy Policy and links them on the
+   sign-in screen ([Terms and Privacy pages](#terms-and-privacy-pages)).
+5. **Your identity provider.** The `person.created` and `person.deleted` webhooks
+   ([webhooks.md](webhooks.md#person-events)) let it follow sign-ups and delete the identity when a
+   person deletes their Aval account.
+
+The per-address limits (`AVAL_OPEN_RATE_LIMIT`, `AVAL_NEW_PEOPLE_PER_IP_PER_DAY`, the public agent
+routes) need `AVAL_CLIENT_IP_HEADER` behind a proxy; without it every client shares the proxy's
+address.
+
+## Retention
+
+With `AVAL_RETENTION_DAYS=N`, the notification round (at most once an hour, one replica at a time,
+in batches of 500) deletes, when every timestamp of the row is older than N days:
+
+1. requests in a final state (approved, answered, denied, expired, cancelled), by `decided_at`,
+   `expires_at` and the result's `executed_at`, with their events, receipts, callback and webhook
+   deliveries. Open requests are never touched, nor a request whose standing approval is still on
+   the books;
+2. standing approvals revoked, expired or used up;
+3. signed batches none of whose requests remain, and delivered or dead webhook deliveries.
+
+Instance events not tied to a request (device enrollments, agent keys created) and devices,
+passkeys and agent keys are kept: they go with account deletion or revocation.
+
+## Terms and Privacy pages
+
+With `AVAL_PAGES_DIR`, `terms.md` and `privacy.md` in that directory (either or both) are served at
+`<AVAL_PUBLIC_ORIGIN>/terms` and `/privacy` as plain pages in the PWA's colors; an absent file is a
+404. The files are read on each request (edit them without a restart). The first `# heading`
+becomes the page title. Only a small Markdown subset is rendered: `#`/`##`/`###` headings,
+paragraphs, `-` and `1.` lists, `---`, `**bold**`, `*italics*`, `` `code` `` and links to `https:`,
+`http:`, `mailto:` or relative paths. Everything else, raw HTML included, is shown as text.
+
+When a page exists, the PWA sign-in screen says "By continuing you agree to the Terms and Privacy
+Policy" with links, and Settings links them too. `GET /api/config` carries
+`pages: { terms, privacy }` (absolute URL, or `null` when absent) for other clients.
 
 ## Running under a path
 

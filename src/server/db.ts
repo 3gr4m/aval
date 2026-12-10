@@ -254,6 +254,19 @@ CREATE TABLE IF NOT EXISTS agent_credentials (
 );
 CREATE INDEX IF NOT EXISTS agent_credentials_owner ON agent_credentials (owner_subject);
 CREATE UNIQUE INDEX IF NOT EXISTS agent_credentials_live_name ON agent_credentials (owner_subject, name) WHERE revoked_at IS NULL;
+
+-- Open sign-up limits (AVAL_NEW_PEOPLE_PER_DAY / _PER_IP_PER_DAY): one row per new person, with no
+-- subject and only a hash of the client address. Rows older than 2 days are dropped.
+CREATE TABLE IF NOT EXISTS signups (
+  id bigserial PRIMARY KEY,
+  at timestamptz NOT NULL DEFAULT now(),
+  source_sha256 text NOT NULL
+);
+CREATE INDEX IF NOT EXISTS signups_at ON signups (at);
+CREATE INDEX IF NOT EXISTS devices_subject ON devices (subject);
+-- Per-person request limit (AVAL_PERSON_REQUESTS_PER_HOUR) and retention (AVAL_RETENTION_DAYS).
+CREATE INDEX IF NOT EXISTS decisions_owner_created ON decisions (owner_subject, created_at);
+CREATE INDEX IF NOT EXISTS decisions_batch ON decisions (batch_id);
 `
 
 /**

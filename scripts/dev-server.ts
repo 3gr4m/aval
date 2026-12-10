@@ -3,6 +3,7 @@
 // provider (the "login" comes straight back with any id_token) and the PWA from dist/web.
 // It lets you run the whole PWA flow in a browser with a virtual authenticator.
 //   npx esbuild scripts/dev-server.ts --bundle --platform=node --format=esm --external:@electric-sql/pglite --banner:js="import{createRequire as __cr}from'node:module';const require=__cr(import.meta.url);" --outfile=.dev/aval-dev.mjs && node .dev/aval-dev.mjs
+// AVAL_PAGES_DIR (optional) serves terms.md / privacy.md from that directory.
 // AVAL_PUBLIC_ORIGIN may carry a path (`http://localhost:8094/a/test`): the app is mounted under it.
 import { serve } from "@hono/node-server"
 import { Hono } from "hono"
@@ -22,7 +23,7 @@ await migrate(db)
 const { privateKey } = await generateKeyPair("EdDSA", { extractable: true })
 const app = createApp({
   db,
-  cfg: { publicOrigin: ORIGIN, rpId: "localhost", internalHosts: ["127.0.0.1"], clients: new Map([["agent-dev", "dev"]]), defaultOwner: "approver-dev", agentBaseUrl: `http://127.0.0.1:${PORT}${BASE}`, oidc: { issuer: `${HOST}/fake-oidc`, clientId: "dev" }, vapidPublicKey: null, version: "dev" },
+  cfg: { publicOrigin: ORIGIN, rpId: "localhost", internalHosts: ["127.0.0.1"], clients: new Map([["agent-dev", "dev"]]), defaultOwner: "approver-dev", agentBaseUrl: `http://127.0.0.1:${PORT}${BASE}`, oidc: { issuer: `${HOST}/fake-oidc`, clientId: "dev" }, vapidPublicKey: null, version: "dev", pagesDir: process.env.AVAL_PAGES_DIR },
   signer: await receiptSigner({ ...(await exportJWK(privateKey)), kid: "dev" }, ORIGIN),
   identity: { verify: async () => ({ subject: "approver-dev", name: "Approver (dev)" }) },
   push: { kick() {}, sendToDevice: async () => 0, allowedEndpoint: () => true },
