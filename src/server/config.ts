@@ -35,7 +35,7 @@ export interface Config {
   apns: ApnsConfig | null
   /** App IDs (`TEAMID.bundle.id`) served in the apple-app-site-association (Universal Links + passkeys in the app). */
   appleAppIds: string[]
-  oidc: { issuer: string; clientId: string; allowedSubjects: string[]; maxAgeS: number; openSignup: boolean; extraScopes: string[] }
+  oidc: { issuer: string; clientId: string; allowedSubjects: string[]; maxAgeS: number; openSignup: boolean; extraScopes: string[]; blockedSubjects: string[] }
   clients: Map<string, string>
   /**
    * Owner (OIDC subject) of the `AVAL_CLIENT_SECRET_<NAME>` credentials: AVAL_DEFAULT_OWNER, or the only
@@ -143,6 +143,7 @@ export function loadConfig(): Config {
       maxAgeS: Number(env("AVAL_OIDC_MAX_AGE", "600")),
       openSignup,
       extraScopes: extraScopes(process.env.AVAL_OIDC_EXTRA_SCOPES),
+      blockedSubjects: list(process.env.AVAL_BLOCKED_SUBJECTS),
     },
     clients,
     defaultOwner,

@@ -142,3 +142,37 @@ describe("tickets serve one flow each", () => {
     expect(await count(w, "SELECT count(*) AS n FROM devices WHERE subject = '*login*' AND revoked_at IS NULL")).toBe(0)
   })
 })
+
+describe("blocked subjects (AVAL_BLOCKED_SUBJECTS)", () => {
+  it("a blocked person cannot enroll, log in, use a device or an agent key, even with open sign-up", async () => {
+    const open = await world()
+    const bob = await enroll(open.app, "bob")
+    const key = await newKey(open, bob, "laptop")
+    // the operator restarts the instance with bob blocked (same database)
+    const { privateKey } = await generateKeyPair("EdDSA", { extractable: true })
+    const app = createApp({
+      db: open.db,
+      signer: await receiptSigner({ ...(await exportJWK(privateKey)), kid: "t2" }, ORIGIN),
+      policy: new Policy({ default_client: { per_hour: 1000, max_pending: 1000 } }),
+      identity: { verify: async (t: string) => ({ subject: t.slice(3) }) },
+      push: { kick() {}, sendToDevice: async () => 0, allowedEndpoint: () => true },
+      cfg: { publicOrigin: ORIGIN, rpId: RP, internalHosts: [INT], clients: new Map([["agent-one", SECRET]]), defaultOwner: "alice", openSignup: true, blockedSubjects: ["bob"], oidc: { issuer: "https://z", clientId: "c" }, vapidPublicKey: null, version: "test", agentRoutes: "public" },
+    })
+    expect((await enrollOptions(app, "bob")).status).toBe(403)
+    expect((await call(app, "GET", "/api/inbox", { token: bob.token })).body.error).toBe("subject_not_allowed")
+    expect((await call(app, "POST", "/v2/requests", { token: key.secret, body: job() })).status).toBe(403)
+    expect((await call(app, "POST", "/v2/requests", { token: key.secret, body: job(), host: RP })).status).toBe(403)
+    const lo = await call(app, "POST", "/api/login/options", { body: {} })
+    expect((await call(app, "POST", "/api/login/verify", { body: { ticket: lo.body.ticket, response: bob.authn.get(lo.body.options.challenge) } })).status).toBe(403)
+    // a ticket obtained before the block is refused at verify
+    const o = await enrollOptions(open.app, "bob")
+    expect((await enrollVerify(app, o.body.ticket, o.body.options.challenge, new SoftAuthenticator(RP, ORIGIN))).status).toBe(403)
+    // others are unaffected
+    expect((await enroll(app, "carol")).token).toMatch(/^avd_/)
+  })
+
+  it("blocking the default owner stops the env credentials too", async () => {
+    const w = await world({ blockedSubjects: ["alice"] })
+    expect((await call(w.app, "POST", "/v2/requests", { token: SECRET, body: job() })).status).toBe(403)
+  })
+})

@@ -22,6 +22,8 @@ export interface OidcConfig {
   maxAgeS: number
   /** AVAL_OPEN_SIGNUP: any subject of the issuer may enroll (the allow-list is not checked). */
   openSignup?: boolean
+  /** AVAL_BLOCKED_SUBJECTS: refused even with open sign-up. */
+  blockedSubjects?: string[]
 }
 
 export function oidcVerifier(cfg: OidcConfig): IdentityVerifier {
@@ -51,7 +53,7 @@ export function oidcVerifier(cfg: OidcConfig): IdentityVerifier {
       if (payload.nonce !== nonce) throw new IdentityError("id_token refused: nonce does not match; sign in again")
       const subject = String(payload.sub ?? "")
       if (!subject) throw new IdentityError("id_token refused: no subject")
-      if (!cfg.openSignup && !cfg.allowedSubjects.includes(subject)) throw new IdentityError("this account cannot approve on this instance")
+      if ((!cfg.openSignup && !cfg.allowedSubjects.includes(subject)) || cfg.blockedSubjects?.includes(subject)) throw new IdentityError("this account cannot approve on this instance")
       return { subject, name: typeof payload.name === "string" ? payload.name : undefined }
     },
   }

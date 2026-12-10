@@ -37,6 +37,7 @@ const app = createApp({
     appleAppIds: cfg.appleAppIds,
     callbackAllowPrivate: cfg.callbackAllowPrivate,
     allowedSubjects: cfg.oidc.allowedSubjects,
+    blockedSubjects: cfg.oidc.blockedSubjects,
     clientIpHeader: cfg.clientIpHeader,
     openRateLimit: cfg.openRateLimit,
     maxBodyBytes: cfg.maxBodyBytes,
@@ -67,7 +68,7 @@ const app = createApp({
 // With a path in AVAL_PUBLIC_ORIGIN the whole app lives under it; anything else on the host is a 404.
 const root = base ? new Hono().route(base, app) : app
 
-console.log(`owners: env credentials → ${cfg.defaultOwner ?? "(none)"}; ${cfg.oidc.openSignup ? "open signup" : `allowed subjects: ${cfg.oidc.allowedSubjects.length}`}; agent routes ${cfg.agentRoutes}`)
+console.log(`owners: env credentials → ${cfg.defaultOwner ?? "(none)"}; ${cfg.oidc.openSignup ? "open signup" : `allowed subjects: ${cfg.oidc.allowedSubjects.length}`}; blocked subjects: ${cfg.oidc.blockedSubjects.length}; agent routes ${cfg.agentRoutes}`)
 const limits = [["max people", cfg.maxPeople], ["new people/day", cfg.newPeoplePerDay], ["new people/address/day", cfg.newPeoplePerIpPerDay], ["requests/person/hour", cfg.personRequestsPerHour], ["retention days", cfg.retentionDays]].filter(([, v]) => v)
 if (limits.length) console.log(`limits: ${limits.map(([k, v]) => `${k} ${v}`).join("; ")}`)
 console.log(`webhooks: ${cfg.webhooks.map((h) => `${h.id} (${h.events.join(",")})`).join("; ") || "none"}`)
