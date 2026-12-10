@@ -249,7 +249,12 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
   const defaultOwner = cfg.defaultOwner || (cfg.allowedSubjects?.length === 1 ? cfg.allowedSubjects[0]! : null)
   // Names a PWA-created credential may not take: they mean something instance-wide (policy, webhooks
   // and resource servers match credentials by name).
-  const reservedNames = new Set<string>([...cfg.clients.keys(), ...Object.keys(policy.resourceServers), ...(deps.reservedClientNames ?? [])])
+  const reservedNames = new Set<string>([
+    ...cfg.clients.keys(),
+    ...Object.keys(policy.resourceServers),
+    ...Object.values(policy.resourceServers).flatMap((rs) => rs.origins ?? []),
+    ...(deps.reservedClientNames ?? []),
+  ])
 
   app.get("/health", async (c) => {
     try {
@@ -307,13 +312,20 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
       who = { client: envClient, owner: defaultOwner }
     } else if (secret.startsWith("avk_")) {
       const k = (
-        await db.query<{ id: string; owner_subject: string; name: string }>(
-          "UPDATE agent_credentials SET last_used_at = now() WHERE secret_sha256 = $1 AND revoked_at IS NULL RETURNING id, owner_subject, name",
+        await db.query<{ id: string; owner_subject: string; name: string; stale: boolean }>(
+          "SELECT id, owner_subject, name, (last_used_at IS NULL OR last_used_at < now() - interval '1 minute') AS stale FROM agent_credentials WHERE secret_sha256 = $1 AND revoked_at IS NULL",
           [sha256hex(secret)],
         )
       ).rows[0]
       if (k && !subjectAllowed(k.owner_subject)) return apiError(c, "subject_not_allowed", "the owner of this credential can no longer use this instance", 403)
-      if (k) who = { client: k.name, owner: k.owner_subject, key: k.id }
+      // A name that became instance-wide after the key was created (a policy client, resource server
+      // or webhook origin added later) would make the key act as that credential: refused.
+      if (k && reservedNames.has(k.name)) return apiError(c, "invalid_client", `the name ${k.name} is now reserved on this instance; create a key with another name`, 401)
+      if (k) {
+        who = { client: k.name, owner: k.owner_subject, key: k.id }
+        // last use, at most once a minute (no write per call under load)
+        if (k.stale) await db.query("UPDATE agent_credentials SET last_used_at = now() WHERE id = $1", [k.id])
+      }
     }
     if (!who) return apiError(c, "invalid_client", "invalid client credential", 401)
     if (!internal) {
@@ -882,7 +894,8 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
       return c.json({ error: "invalid_request", error_description: isWatch ? "items (1 a 50) e watch_sig" : "items (1 a 50) e webauthn" }, 400)
     }
     const sigHash = sha256hex(isWatch ? watchSig! : assertion!.response.signature)
-    const prev = await db.query<{ result: unknown }>("SELECT result FROM batches WHERE sig_hash = $1", [sigHash])
+    // Idempotent replay: only of a batch signed on one of this person's devices.
+    const prev = await db.query<{ result: unknown }>("SELECT b.result FROM batches b JOIN devices d ON d.id = b.device_id WHERE b.sig_hash = $1 AND d.subject = $2", [sigHash, dev.subject])
     if (prev.rows[0]) return c.json(prev.rows[0].result)
 
     const ids = items.map((i) => String(i.id))

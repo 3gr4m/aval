@@ -116,8 +116,13 @@ export interface Emitter {
   person(q: Db["query"], type: PersonEvent, subject: string): Promise<void>
 }
 
-export function createEmitter(hooks: WebhookConfig[], publicOrigin: string): Emitter {
-  const wants = (h: WebhookConfig, type: WebhookEvent, client: string) => h.events.includes(type) && (!h.origins || h.origins.includes(client))
+/**
+ * `defaultOwner` (AVAL_DEFAULT_OWNER): a destination with `origins` names env credentials, so it only
+ * receives requests of that owner (a person's key can never pass for one of those names).
+ */
+export function createEmitter(hooks: WebhookConfig[], publicOrigin: string, opts: { defaultOwner?: string | null } = {}): Emitter {
+  const wants = (h: WebhookConfig, type: WebhookEvent, row: Pick<DecisionRow, "client" | "owner_subject">) =>
+    h.events.includes(type) && (!h.origins || (h.origins.includes(row.client) && (!opts.defaultOwner || row.owner_subject === opts.defaultOwner)))
   async function enqueue(q: Db["query"], h: WebhookConfig, type: WebhookEvent, decisionId: string | null, owner: string | null | undefined, data: unknown) {
     const id = `msg_${randomToken(18)}`
     const body = JSON.stringify({ type, timestamp: new Date().toISOString(), data })
@@ -125,11 +130,11 @@ export function createEmitter(hooks: WebhookConfig[], publicOrigin: string): Emi
   }
   return {
     async decision(q, type, row) {
-      for (const h of hooks) if (wants(h, type, row.client)) await enqueue(q, h, type, row.id, row.owner_subject, { decision: decisionData(row, publicOrigin, !!h.include_action) })
+      for (const h of hooks) if (wants(h, type, row)) await enqueue(q, h, type, row.id, row.owner_subject, { decision: decisionData(row, publicOrigin, !!h.include_action) })
     },
     async batch(q, batchId, rows) {
       for (const h of hooks) {
-        const mine = rows.filter((r) => wants(h, "batch.decided", r.client))
+        const mine = rows.filter((r) => wants(h, "batch.decided", r))
         if (mine.length) await enqueue(q, h, "batch.decided", null, mine[0]!.owner_subject, { batch_id: batchId, decided_via: mine[0]!.decided_via ?? "passkey", items: mine.map((r) => decisionData(r, publicOrigin, !!h.include_action)) })
       }
     },

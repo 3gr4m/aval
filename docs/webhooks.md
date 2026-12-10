@@ -29,8 +29,8 @@ request's result with its receipt): see [api-v2.md](api-v2.md#callbacks).
 | `url` | Where the `POST` goes. Recommended: an address only reachable on the private network. |
 | `secret` or `secret_env` | HMAC secret. Format `whsec_<base64>` (Standard Webhooks) or plain text. Prefer `secret_env` (the name of another env var), so the secret is not repeated inside the JSON. |
 | `events` | Which events. Absent = every `decision.*` and `batch.decided` event; the [person events](#person-events) only go to destinations that list them. `decision.escalated` (removed with the v1 API) is accepted and ignored. |
-| `origins` | Only requests from these clients. Absent = all. Person events are not filtered by it. |
-| `include_action` | Includes `authorization_details` (tool, input, content…) in the payload. Default `false`: the payload carries only the summary (`binding_message`). |
+| `origins` | Only requests from these clients (env credentials, `AVAL_CLIENT_SECRET_<NAME>`), and only those of `AVAL_DEFAULT_OWNER`. Absent = all requests of **every person** on the instance. Person events are not filtered by it. |
+| `include_action` | Includes `authorization_details` (tool, input, content…) in the payload. Default `false`: the payload carries only the summary (`binding_message`). With open sign-up and no `origins`, that is other people's content. |
 
 ## Delivery
 
