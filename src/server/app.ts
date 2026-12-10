@@ -215,8 +215,11 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
     })
   }
   const allowed = cfg.allowedSubjects?.length && !cfg.openSignup ? new Set(cfg.allowedSubjects) : null
-  /** With an allow-list (and no open signup), only listed subjects keep using their devices, passkeys and agent keys. */
-  const subjectAllowed = (subject: string) => !allowed || allowed.has(subject)
+  /**
+   * With an allow-list (and no open signup), only listed subjects keep using their devices, passkeys
+   * and agent keys. A subject starting with `*` is never a person (reserved).
+   */
+  const subjectAllowed = (subject: string) => !!subject && !subject.startsWith("*") && (!allowed || allowed.has(subject))
   /** Owner of the env credentials (`clients`). */
   const defaultOwner = cfg.defaultOwner || (cfg.allowedSubjects?.length === 1 ? cfg.allowedSubjects[0]! : null)
   // Names a PWA-created credential may not take: they mean something instance-wide (policy, webhooks
@@ -275,6 +278,7 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
     if (envClient) {
       if (policy.resourceServers[envClient]) return apiError(c, "unauthorized_client", "a resource server may only use /rs/*", 403)
       if (!defaultOwner) return apiError(c, "invalid_client", "this credential has no owner (the operator sets AVAL_DEFAULT_OWNER)", 401)
+      if (!subjectAllowed(defaultOwner)) return apiError(c, "subject_not_allowed", "the owner of this credential can no longer use this instance", 403)
       who = { client: envClient, owner: defaultOwner }
     } else if (secret.startsWith("avk_")) {
       const k = (
@@ -464,6 +468,7 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
       if (err instanceof IdentityError) return c.json({ error: "unauthorized", error_description: err.message }, 401)
       throw err
     }
+    if (!subjectAllowed(who.subject)) return c.json({ error: "subject_not_allowed", error_description: "this account cannot approve on this instance" }, 403)
     // Early answer (before the person creates a passkey); /api/enroll/verify checks again, serialized.
     if (limitsPeople && (await isNewPerson(db.query, who.subject))) {
       const refused = await signupRefusal(db.query, clientAddress(c, cfg.clientIpHeader))
@@ -484,17 +489,18 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
     })
     const ticket = randomToken(18)
     await purgeExpired(db.query)
-    await db.query("INSERT INTO enroll_tickets (id, subject, challenge, expires_at) VALUES ($1,$2,$3, now() + interval '5 minutes')", [ticket, who.subject, options.challenge])
+    await db.query("INSERT INTO enroll_tickets (id, kind, subject, challenge, expires_at) VALUES ($1, 'enroll', $2, $3, now() + interval '5 minutes')", [ticket, who.subject, options.challenge])
     return c.json({ ticket, options })
   })
 
   app.post("/api/enroll/verify", async (c) => {
     const body = await readBody(c)
     const t = await db.query<{ subject: string; challenge: string }>(
-      "DELETE FROM enroll_tickets WHERE id = $1 AND expires_at > now() RETURNING subject, challenge",
+      "DELETE FROM enroll_tickets WHERE id = $1 AND kind = 'enroll' AND expires_at > now() RETURNING subject, challenge",
       [String(body.ticket ?? "")],
     )
     if (!t.rows[0]) return c.json({ error: "invalid_ticket", error_description: "enrollment expired; sign in again" }, 400)
+    if (!subjectAllowed(t.rows[0].subject)) return c.json({ error: "subject_not_allowed", error_description: "this account cannot approve on this instance" }, 403)
     let v
     try {
       v = await verifyRegistrationResponse({
@@ -559,13 +565,13 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
     const options = await generateAuthenticationOptions({ rpID: cfg.rpId, userVerification: "required", allowCredentials: [] })
     const ticket = randomToken(18)
     await purgeExpired(db.query)
-    await db.query("INSERT INTO enroll_tickets (id, subject, challenge, expires_at) VALUES ($1, '*login*', $2, now() + interval '5 minutes')", [ticket, options.challenge])
+    await db.query("INSERT INTO enroll_tickets (id, kind, subject, challenge, expires_at) VALUES ($1, 'login', '', $2, now() + interval '5 minutes')", [ticket, options.challenge])
     return c.json({ ticket, options })
   })
 
   app.post("/api/login/verify", async (c) => {
     const body = await readBody(c)
-    const t = await db.query<{ challenge: string }>("DELETE FROM enroll_tickets WHERE id = $1 AND subject = '*login*' AND expires_at > now() RETURNING challenge", [String(body.ticket ?? "")])
+    const t = await db.query<{ challenge: string }>("DELETE FROM enroll_tickets WHERE id = $1 AND kind = 'login' AND expires_at > now() RETURNING challenge", [String(body.ticket ?? "")])
     if (!t.rows[0]) return c.json({ error: "invalid_ticket", error_description: "login expired; try again" }, 400)
     const response = body.response as AuthenticationResponseJSON
     const cred = (await db.query<{ id: string; subject: string; public_key: Buffer; counter: string; transports: string[] | null }>("SELECT * FROM credentials WHERE id = $1", [response?.id])).rows[0]
@@ -1092,14 +1098,14 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
     const options = await generateAuthenticationOptions({ rpID: cfg.rpId, userVerification: "required", allowCredentials: [{ id: dev.credential_id }] })
     const ticket = randomToken(18)
     await purgeExpired(db.query)
-    await db.query("INSERT INTO enroll_tickets (id, subject, challenge, expires_at) VALUES ($1,$2,$3, now() + interval '5 minutes')", [ticket, `*delete*${dev.subject}`, options.challenge])
+    await db.query("INSERT INTO enroll_tickets (id, kind, subject, challenge, expires_at) VALUES ($1, 'delete', $2, $3, now() + interval '5 minutes')", [ticket, dev.subject, options.challenge])
     return c.json({ ticket, options })
   })
 
   app.post("/api/me/delete", async (c) => {
     const body = await readBody(c)
     const dev = c.get("device")
-    const t = await db.query<{ challenge: string }>("DELETE FROM enroll_tickets WHERE id = $1 AND subject = $2 AND expires_at > now() RETURNING challenge", [String(body.ticket ?? ""), `*delete*${dev.subject}`])
+    const t = await db.query<{ challenge: string }>("DELETE FROM enroll_tickets WHERE id = $1 AND kind = 'delete' AND subject = $2 AND expires_at > now() RETURNING challenge", [String(body.ticket ?? ""), dev.subject])
     if (!t.rows[0]) return c.json({ error: "invalid_ticket", error_description: "confirmation expired; try again" }, 400)
     const assertion = body.webauthn as AuthenticationResponseJSON | undefined
     const cred = assertion?.id
@@ -1174,7 +1180,7 @@ export async function deletePerson(q: Db["query"], subject: string): Promise<Rec
   const dv = await q("DELETE FROM devices WHERE subject = $1", [subject])
   const cr = await q("DELETE FROM credentials WHERE subject = $1", [subject])
   const ak = await q("DELETE FROM agent_credentials WHERE owner_subject = $1", [subject])
-  await q("DELETE FROM enroll_tickets WHERE subject = $1 OR subject = $2", [subject, `*delete*${subject}`])
+  await q("DELETE FROM enroll_tickets WHERE subject = $1", [subject])
   const counts = { decisions: d.rowCount, devices: dv.rowCount, passkeys: cr.rowCount, agent_keys: ak.rowCount }
   await logEvent(q, null, "account_deleted", { subject_sha256: sha256hex(subject), ...counts })
   return counts

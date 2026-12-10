@@ -1,0 +1,144 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Guards for an instance open to sign-up: each ticket serves one flow, blocked people, bounded
+// delivery (push, callbacks), the rate limiter and client address, MCP batches, account deletion
+// completeness and smaller hardening. Same harness as signup.test.ts.
+import { exportJWK, generateKeyPair } from "jose"
+import { describe, expect, it } from "vitest"
+import { batchChallengeB64, buildGranted, grantedHash } from "../src/core/aval.js"
+import type { DecisionView } from "../src/core/types.js"
+import { createApp, type AppConfig, type Deps } from "../src/server/app.js"
+import { migrate } from "../src/server/db.js"
+import { IdentityError } from "../src/server/identity.js"
+import { Policy } from "../src/server/policy.js"
+import { receiptSigner } from "../src/server/receipts.js"
+import { memoryDb } from "./helpers/pglite.js"
+import { SoftAuthenticator } from "./helpers/softauthn.js"
+
+const ORIGIN = "https://aval.test"
+const RP = "aval.test"
+const INT = "aval.internal.test"
+const SECRET = "agent-one-secret"
+
+type App = ReturnType<typeof createApp>
+interface Person { sub: string; authn: SoftAuthenticator; token: string; deviceId: string }
+
+async function call(app: App, method: string, path: string, opts: { body?: unknown; token?: string; ip?: string; host?: string } = {}) {
+  const res = await app.request(path, {
+    method,
+    headers: {
+      host: opts.host ?? (/^\/(v2|rs)\/|^\/mcp$/.test(path) ? INT : RP),
+      "content-type": "application/json",
+      accept: "application/json, text/event-stream",
+      ...(opts.token ? { authorization: `Bearer ${opts.token}` } : {}),
+      ...(opts.ip ? { "x-real-ip": opts.ip } : {}),
+    },
+    body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
+  })
+  const text = await res.text()
+  let body: Record<string, any> = {}
+  try {
+    body = JSON.parse(text)
+  } catch {
+    body = { text }
+  }
+  return { status: res.status, body, headers: res.headers }
+}
+
+const enrollOptions = (app: App, sub: string, ip?: string) => call(app, "POST", "/api/enroll/options", { body: { id_token: `id:${sub}`, nonce: "n" }, ip })
+const enrollVerify = (app: App, ticket: string, challenge: string, authn: SoftAuthenticator, ip?: string) =>
+  call(app, "POST", "/api/enroll/verify", { body: { ticket, response: authn.create(challenge), device_name: "test" }, ip })
+
+async function enroll(app: App, sub: string, ip?: string): Promise<Person> {
+  const authn = new SoftAuthenticator(RP, ORIGIN)
+  const o = await enrollOptions(app, sub, ip)
+  expect(o.status, JSON.stringify(o.body)).toBe(200)
+  const v = await enrollVerify(app, o.body.ticket, o.body.options.challenge, authn, ip)
+  expect(v.status, JSON.stringify(v.body)).toBe(200)
+  return { sub, authn, token: v.body.device_token, deviceId: v.body.device_id }
+}
+
+async function world(cfg: Partial<AppConfig> = {}, extra: Partial<Deps> = {}) {
+  const db = await memoryDb()
+  await migrate(db)
+  const { privateKey } = await generateKeyPair("EdDSA", { extractable: true })
+  const deps: Omit<Deps, "cfg"> = {
+    db,
+    signer: await receiptSigner({ ...(await exportJWK(privateKey)), kid: "t1" }, ORIGIN),
+    policy: new Policy({ default_client: { per_hour: 1000, max_pending: 1000 } }),
+    identity: { verify: async (t: string) => { if (!t.startsWith("id:")) throw new IdentityError("no"); return { subject: t.slice(3) } } },
+    push: { kick() {}, sendToDevice: async () => 0, allowedEndpoint: () => true },
+    pollMs: 20,
+    ...extra,
+  }
+  const base: AppConfig = { publicOrigin: ORIGIN, rpId: RP, internalHosts: [INT], clients: new Map([["agent-one", SECRET]]), defaultOwner: "alice", openSignup: true, clientIpHeader: "x-real-ip", oidc: { issuer: "https://z", clientId: "c" }, vapidPublicKey: null, version: "test", agentRoutes: "public" }
+  const app = createApp({ ...deps, cfg: { ...base, ...cfg } })
+  const as = (p: Person | string) => (method: string, path: string, body?: unknown) => call(app, method, path, { body, token: typeof p === "string" ? p : p.token })
+  return { db, app, as }
+}
+type World = Awaited<ReturnType<typeof world>>
+
+const job = (title = "Restart web", input: Record<string, unknown> = { service: "web" }, extra: Record<string, unknown> = {}) => ({ kind: "action", title, action: { tool: "deploy.run", input }, wait: 0, ...extra })
+
+async function newKey(w: World, p: Person, name: string): Promise<{ id: string; secret: string }> {
+  const r = await w.as(p)("POST", "/api/agent-keys", { name })
+  expect(r.status, JSON.stringify(r.body)).toBe(201)
+  return { id: r.body.id, secret: r.body.secret }
+}
+
+async function approve(w: World, p: Person, ids: string[]) {
+  const views = ((await w.as(p)("GET", "/api/inbox?since=0")).body.decisions as DecisionView[]).filter((v) => ids.includes(v.id))
+  const items = []
+  const sent = []
+  for (const view of views) {
+    const g = await buildGranted(view, { verdict: "approve" })
+    items.push({ id: view.id, request_hash: view.request_hash, decision: g.decision, granted_hash: await grantedHash(g) })
+    sent.push({ id: view.id, granted: g })
+  }
+  const r = await w.as(p)("POST", "/api/batches", { items: sent, webauthn: p.authn.get(await batchChallengeB64(items)) })
+  expect(r.status, JSON.stringify(r.body)).toBe(200)
+  return r.body
+}
+
+const count = async (w: World, sql: string, params: unknown[] = []) => Number((await w.db.query<{ n: string | number }>(sql, params)).rows[0]!.n)
+
+describe("tickets serve one flow each", () => {
+  it("a login ticket or an account-deletion ticket cannot enroll a device", async () => {
+    const w = await world({ maxPeople: 5 })
+    const bob = await enroll(w.app, "bob")
+    const lo = await call(w.app, "POST", "/api/login/options", { body: {} })
+    expect(lo.status).toBe(200)
+    const viaLogin = await enrollVerify(w.app, lo.body.ticket, lo.body.options.challenge, new SoftAuthenticator(RP, ORIGIN))
+    expect(viaLogin.status).toBe(400)
+    expect(viaLogin.body.error).toBe("invalid_ticket")
+    const del = await w.as(bob)("POST", "/api/me/delete/options", {})
+    const viaDelete = await enrollVerify(w.app, del.body.ticket, del.body.options.challenge, new SoftAuthenticator(RP, ORIGIN))
+    expect(viaDelete.status).toBe(400)
+    expect(await count(w, "SELECT count(*) AS n FROM devices WHERE subject <> 'bob'")).toBe(0)
+  })
+
+  it("an enrollment ticket cannot log in, and a deletion ticket only deletes its own person", async () => {
+    const w = await world()
+    const bob = await enroll(w.app, "bob")
+    const carol = await enroll(w.app, "carol")
+    const o = await enrollOptions(w.app, "bob")
+    const asLogin = await call(w.app, "POST", "/api/login/verify", { body: { ticket: o.body.ticket, response: bob.authn.get(o.body.options.challenge) } })
+    expect(asLogin.status).toBe(400)
+    const lo = await call(w.app, "POST", "/api/login/options", { body: {} })
+    const asDelete = await w.as(bob)("POST", "/api/me/delete", { ticket: lo.body.ticket, webauthn: bob.authn.get(lo.body.options.challenge) })
+    expect(asDelete.status).toBe(400)
+    const carolTicket = await w.as(carol)("POST", "/api/me/delete/options", {})
+    const cross = await w.as(bob)("POST", "/api/me/delete", { ticket: carolTicket.body.ticket, webauthn: bob.authn.get(carolTicket.body.options.challenge) })
+    expect(cross.status).toBe(400)
+    expect(await count(w, "SELECT count(*) AS n FROM devices WHERE subject = 'bob' AND revoked_at IS NULL")).toBe(1)
+  })
+
+  it("reserved subjects (starting with *) never enroll, and anything under one stops working", async () => {
+    const w = await world()
+    expect((await enrollOptions(w.app, "*login*")).status).toBe(403)
+    // a row left by an older version
+    await w.db.query("INSERT INTO devices (id, token_hash, subject, credential_id) VALUES ('dev_old', encode(sha256('avd_old'::bytea), 'hex'), '*login*', 'c')")
+    expect((await call(w.app, "GET", "/api/inbox", { token: "avd_old" })).status).toBe(403)
+    await migrate(w.db)
+    expect(await count(w, "SELECT count(*) AS n FROM devices WHERE subject = '*login*' AND revoked_at IS NULL")).toBe(0)
+  })
+})

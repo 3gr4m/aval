@@ -131,6 +131,9 @@ CREATE TABLE IF NOT EXISTS enroll_tickets (
   challenge text NOT NULL,
   expires_at timestamptz NOT NULL
 );
+-- Each ticket serves one flow only: enroll (after the identity provider), login (passkey) or delete
+-- (account deletion). A verify route consumes only tickets of its own kind.
+ALTER TABLE enroll_tickets ADD COLUMN IF NOT EXISTS kind text NOT NULL DEFAULT 'enroll';
 CREATE TABLE IF NOT EXISTS batches (
   id text PRIMARY KEY,
   device_id text NOT NULL,
@@ -278,6 +281,11 @@ export async function migrate(db: Db, opts: { defaultOwner?: string | null } = {
   await db.tx(async (q) => {
     await q("SELECT pg_advisory_xact_lock(7413001)")
     for (const stmt of SCHEMA.split(";").map((s) => s.trim()).filter(Boolean)) await q(stmt)
+    // Tickets from before ticket kinds (5-minute lifetime) carried their flow in the subject: dropped.
+    await q("DELETE FROM enroll_tickets WHERE subject LIKE '*%'")
+    // Subjects starting with '*' are never people: anything enrolled under one is retired.
+    await q("UPDATE devices SET revoked_at = now() WHERE subject LIKE '*%' AND revoked_at IS NULL")
+    await q("UPDATE agent_credentials SET revoked_at = now() WHERE owner_subject LIKE '*%' AND revoked_at IS NULL")
     if (opts.defaultOwner) await q("UPDATE decisions SET owner_subject = $1 WHERE owner_subject IS NULL", [opts.defaultOwner])
     await q(
       `UPDATE standing_approvals s SET owner_subject = d.owner_subject FROM decisions d
