@@ -7,6 +7,7 @@ import * as webpush from "web-push"
 import type { ApnsEnv, ApnsSender } from "./apns.js"
 import { enqueueCallback } from "./callbacks.js"
 import type { Db } from "./db.js"
+import { purgeRetention } from "./retention.js"
 import { logEvent } from "./util.js"
 import type { DecisionRow } from "./views.js"
 import type { Emitter } from "./webhooks.js"
@@ -114,6 +115,9 @@ export function createNotifier(opts: {
   tickMs?: number
   /** Path prefix of the public origin ("" without one): push targets open `<prefix>/d/<id>`. */
   basePath?: string
+  /** AVAL_RETENTION_DAYS: the round also deletes what is done and older (at most once per `retentionEveryMs`). */
+  retentionDays?: number
+  retentionEveryMs?: number
 }): PushSender & { start(): void; stop(): void; tick(now?: Date): Promise<void> } {
   const { db, vapid, emitter } = opts
   const apns = opts.apns ?? null
@@ -121,6 +125,7 @@ export function createNotifier(opts: {
   if (vapid) webpush.setVapidDetails(vapid.subject, vapid.publicKey, vapid.privateKey)
   let timer: NodeJS.Timeout | null = null
   let kickTimer: NodeJS.Timeout | null = null
+  let retentionAt = 0
 
   async function send(sub: { endpoint: string; keys: { p256dh: string; auth: string } }, payload: PushPayload, urgent: boolean): Promise<boolean> {
     if (!vapid) return false
@@ -195,6 +200,11 @@ export function createNotifier(opts: {
       for (const id of p.ids) await logEvent(db.query, id, "push", { sent })
     }
     await opts.deliverer.deliverDue()
+    if (opts.retentionDays && now.getTime() - retentionAt >= (opts.retentionEveryMs ?? 3600_000)) {
+      retentionAt = now.getTime()
+      const n = await purgeRetention(db, opts.retentionDays, { now })
+      if (n && (n.decisions || n.standing || n.batches || n.webhooks)) console.log(`retention: deleted ${n.decisions} requests, ${n.standing} standing approvals, ${n.batches} batches, ${n.webhooks} webhook deliveries`)
+    }
   }
 
   const safeTick = () => tick().catch((err) => console.error("notifier:", (err as Error).message))

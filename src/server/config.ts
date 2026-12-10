@@ -62,6 +62,18 @@ export interface Config {
   cspConnectSrc: string[]
   pushShowTitle: boolean
   webDir: string
+  /** Open sign-up limits (all optional; absent = no limit). */
+  maxPeople: number | undefined
+  newPeoplePerDay: number | undefined
+  newPeoplePerIpPerDay: number | undefined
+  /** Requests opened per person per rolling hour, across all their credentials (absent = no limit). */
+  personRequestsPerHour: number | undefined
+  /** Live agent keys per person (default 20). */
+  maxKeysPerPerson: number
+  /** Days final requests are kept (absent = forever). */
+  retentionDays: number | undefined
+  /** Directory with `terms.md` and `privacy.md`, served at `/terms` and `/privacy`. */
+  pagesDir: string | undefined
 }
 
 function positiveInt(name: string, fallback: number): number {
@@ -71,6 +83,15 @@ function positiveInt(name: string, fallback: number): number {
   if (!Number.isSafeInteger(n) || n < 1) throw new Error(`${name} must be a positive integer`)
   return n
 }
+
+/** A positive integer, or undefined when unset (no limit). */
+function optionalPositiveInt(name: string): number | undefined {
+  const raw = process.env[name]
+  return raw === undefined || raw.trim() === "" ? undefined : positiveInt(name, 0)
+}
+
+/** Default live agent keys per person (AVAL_MAX_KEYS_PER_PERSON). */
+export const DEFAULT_MAX_KEYS_PER_PERSON = 20
 
 /** Default calls per minute per address and per credential on the public agent routes (AVAL_AGENT_RATE_LIMIT). */
 export const DEFAULT_AGENT_RATE_LIMIT = 120
@@ -133,6 +154,13 @@ export function loadConfig(): Config {
     cspConnectSrc: (process.env.AVAL_CSP_CONNECT_SRC ?? "").split(/[\s,]+/).map((s) => s.trim()).filter(Boolean),
     pushShowTitle: process.env.AVAL_PUSH_SHOW_TITLE !== "0" && process.env.AVAL_PUSH_SHOW_TITLE !== "false",
     webDir: env("AVAL_WEB_DIR", new URL("./web", import.meta.url).pathname),
+    maxPeople: optionalPositiveInt("AVAL_MAX_PEOPLE"),
+    newPeoplePerDay: optionalPositiveInt("AVAL_NEW_PEOPLE_PER_DAY"),
+    newPeoplePerIpPerDay: optionalPositiveInt("AVAL_NEW_PEOPLE_PER_IP_PER_DAY"),
+    personRequestsPerHour: optionalPositiveInt("AVAL_PERSON_REQUESTS_PER_HOUR"),
+    maxKeysPerPerson: positiveInt("AVAL_MAX_KEYS_PER_PERSON", DEFAULT_MAX_KEYS_PER_PERSON),
+    retentionDays: optionalPositiveInt("AVAL_RETENTION_DAYS"),
+    pagesDir: process.env.AVAL_PAGES_DIR?.trim() || undefined,
   }
 }
 

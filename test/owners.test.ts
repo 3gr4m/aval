@@ -298,7 +298,7 @@ describe("ownership: notifications", () => {
     const sent: { token: string; payload: PushPayload }[] = []
     const apns: ApnsSender = { send: async (token, _env, payload) => (sent.push({ token, payload }), { ok: true, status: 200, gone: false }), close() {} }
     const w = await world()
-    const notifier = createNotifier({ db: w.db, vapid: null, apns, emitter: { decision: async () => {}, batch: async () => {} }, deliverer: { deliverDue: async () => 0 }, cfg: { tz: "UTC", digestHours: [], showTitle: true } })
+    const notifier = createNotifier({ db: w.db, vapid: null, apns, emitter: { decision: async () => {}, batch: async () => {}, person: async () => {} }, deliverer: { deliverDue: async () => 0 }, cfg: { tz: "UTC", digestHours: [], showTitle: true } })
     const aliceTok = "a".repeat(64)
     const bobTok = "b".repeat(64)
     expect((await w.as(w.alice)("POST", "/api/push/apns", { token: aliceTok, env: "production" })).status).toBe(200)

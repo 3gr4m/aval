@@ -23,7 +23,7 @@ const hooks = createDeliverer({ db, hooks: cfg.webhooks })
 const callbacks = createCallbackDeliverer({ db, receipts: createReceipts(db, signer), allowPrivate: cfg.callbackAllowPrivate, publicOrigin: cfg.publicOrigin })
 // One delivery round for both outboxes: instance webhooks and v2 per-request callbacks.
 const deliverer = { deliverDue: async () => (await hooks.deliverDue()) + (await callbacks.deliverDue()) }
-const notifier = createNotifier({ db, vapid: cfg.vapid, apns: cfg.apns ? createApns(cfg.apns) : null, emitter, deliverer, cfg: cfg.notify, basePath: base })
+const notifier = createNotifier({ db, vapid: cfg.vapid, apns: cfg.apns ? createApns(cfg.apns) : null, emitter, deliverer, cfg: cfg.notify, basePath: base, retentionDays: cfg.retentionDays })
 const app = createApp({
   db,
   cfg: {
@@ -47,6 +47,12 @@ const app = createApp({
     agentRoutes: cfg.agentRoutes,
     agentRateLimit: cfg.agentRateLimit,
     agentBaseUrl: cfg.agentBaseUrl,
+    maxPeople: cfg.maxPeople,
+    newPeoplePerDay: cfg.newPeoplePerDay,
+    newPeoplePerIpPerDay: cfg.newPeoplePerIpPerDay,
+    personRequestsPerHour: cfg.personRequestsPerHour,
+    maxKeysPerPerson: cfg.maxKeysPerPerson,
+    pagesDir: cfg.pagesDir,
     version: readVersion(),
   },
   reservedClientNames: [...cfg.policy.clientNames, ...cfg.webhooks.flatMap((h) => h.origins ?? [])],
@@ -62,6 +68,8 @@ const app = createApp({
 const root = base ? new Hono().route(base, app) : app
 
 console.log(`owners: env credentials → ${cfg.defaultOwner ?? "(none)"}; ${cfg.oidc.openSignup ? "open signup" : `allowed subjects: ${cfg.oidc.allowedSubjects.length}`}; agent routes ${cfg.agentRoutes}`)
+const limits = [["max people", cfg.maxPeople], ["new people/day", cfg.newPeoplePerDay], ["new people/address/day", cfg.newPeoplePerIpPerDay], ["requests/person/hour", cfg.personRequestsPerHour], ["retention days", cfg.retentionDays]].filter(([, v]) => v)
+if (limits.length) console.log(`limits: ${limits.map(([k, v]) => `${k} ${v}`).join("; ")}`)
 console.log(`webhooks: ${cfg.webhooks.map((h) => `${h.id} (${h.events.join(",")})`).join("; ") || "none"}`)
 if (cfg.policy.ignored.length) console.log(`AVAL_POLICY: API v1 keys ignored: ${cfg.policy.ignored.join(", ")}`)
 notifier.start()

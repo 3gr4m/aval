@@ -33,6 +33,7 @@ import { randomInt } from "node:crypto"
 import { toView, type DecisionRow } from "./views.js"
 import { IdentityError, type IdentityVerifier } from "./identity.js"
 import type { Emitter } from "./webhooks.js"
+import { mountPages, pagesPresent } from "./pages.js"
 import { parseWatchKey, publicKeySha256, verifyWatchSig, WatchKeyError } from "./watch.js"
 import { enqueueCallback } from "./callbacks.js"
 import { mountV2, onV2Decided, type Requester } from "./v2.js"
@@ -87,6 +88,16 @@ export interface AppConfig {
   agentRateLimit?: number
   /** Base URL of the agent routes shown with a new agent key (AVAL_AGENT_BASE_URL). */
   agentBaseUrl?: string | null
+  /** Open sign-up limits (absent = no limit): people in all, new people per UTC day, per client address per UTC day. */
+  maxPeople?: number
+  newPeoplePerDay?: number
+  newPeoplePerIpPerDay?: number
+  /** Requests opened per person per rolling hour, across all their credentials (AVAL_PERSON_REQUESTS_PER_HOUR). */
+  personRequestsPerHour?: number
+  /** Live agent keys per person (AVAL_MAX_KEYS_PER_PERSON, default 20). */
+  maxKeysPerPerson?: number
+  /** Directory with `terms.md` / `privacy.md` served at `/terms` and `/privacy` (AVAL_PAGES_DIR). */
+  pagesDir?: string
   version: string
 }
 
@@ -125,7 +136,7 @@ const OPEN = ["pending", "delivered"]
  */
 const NOT_ANOTHER_PERSON = (table: string) => `NOT EXISTS (SELECT 1 FROM devices o WHERE o.id = ${table}.device_id AND o.revoked_at IS NULL AND o.subject <> $4)`
 
-/** Live agent credentials one person may hold. */
+/** Live agent credentials one person may hold, unless AVAL_MAX_KEYS_PER_PERSON says otherwise. */
 const MAX_AGENT_KEYS = 20
 const AGENT_KEY_NAME = /^[a-z0-9][a-z0-9-]{0,39}$/
 
@@ -177,7 +188,7 @@ function apiError(c: Context, error: string, description: string, status: 401 | 
 export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
   const { db, cfg, signer, identity, push } = deps
   const policy = deps.policy ?? new Policy()
-  const emitter: Emitter = deps.emitter ?? { decision: async () => {}, batch: async () => {} }
+  const emitter: Emitter = deps.emitter ?? { decision: async () => {}, batch: async () => {}, person: async () => {} }
   const pollMs = deps.pollMs ?? 1500
   const receipts = createReceipts(db, signer)
   const app = new Hono<{ Variables: Vars }>()
@@ -409,8 +420,39 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
       oidc: { issuer: cfg.oidc.issuer, client_id: cfg.oidc.clientId },
       vapid_public_key: cfg.vapidPublicKey,
       apns: cfg.apns ?? false,
+      pages: pagesPresent(cfg.pagesDir, cfg.publicOrigin),
     }),
   )
+
+  // ───────────────────── open sign-up limits ─────────────────────
+  // A "person" is a subject with a device (revoked ones count: the passkey stays). A new person is the
+  // first enrollment of a subject. Each limit is optional; without any, nothing below runs.
+  const limitsPeople = !!(cfg.maxPeople || cfg.newPeoplePerDay || cfg.newPeoplePerIpPerDay)
+  const countsSignups = !!(cfg.newPeoplePerDay || cfg.newPeoplePerIpPerDay)
+  const isNewPerson = async (q: Db["query"], subject: string) => !(await q("SELECT 1 FROM devices WHERE subject = $1 LIMIT 1", [subject])).rows[0]
+  /** Why a new person may not sign up now (null = may). `source` is the client address. */
+  async function signupRefusal(q: Db["query"], source: string): Promise<{ status: 403 | 429; error: string; description: string; retryAfter?: number } | null> {
+    if (cfg.maxPeople) {
+      const n = Number((await q<{ n: string | number }>("SELECT count(DISTINCT subject) AS n FROM devices")).rows[0]?.n ?? 0)
+      if (n >= cfg.maxPeople) return { status: 403, error: "signup_closed", description: "Sign-up is temporarily closed" }
+    }
+    if (countsSignups) {
+      const r = await q<{ day: string | number; mine: string | number }>(
+        `SELECT count(*) AS day, count(*) FILTER (WHERE source_sha256 = $1) AS mine
+           FROM signups WHERE at >= date_trunc('day', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'`,
+        [sha256hex(`signup:${source}`)],
+      )
+      const row = r.rows[0]
+      const retryAfter = Math.max(Math.ceil((86_400_000 - (Date.now() % 86_400_000)) / 1000), 1) // until the next UTC day
+      if (cfg.newPeoplePerDay && Number(row?.day ?? 0) >= cfg.newPeoplePerDay) return { status: 429, error: "signup_closed", description: "Sign-up is temporarily closed", retryAfter }
+      if (cfg.newPeoplePerIpPerDay && Number(row?.mine ?? 0) >= cfg.newPeoplePerIpPerDay) return { status: 429, error: "signup_limited", description: "Too many new accounts from this network today", retryAfter }
+    }
+    return null
+  }
+  const refuseSignup = (c: Context, r: NonNullable<Awaited<ReturnType<typeof signupRefusal>>>) => {
+    if (r.retryAfter) c.header("retry-after", String(r.retryAfter))
+    return c.json({ error: r.error, error_description: r.description }, r.status)
+  }
 
   app.post("/api/enroll/options", async (c) => {
     const body = await readBody(c)
@@ -420,6 +462,11 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
     } catch (err) {
       if (err instanceof IdentityError) return c.json({ error: "unauthorized", error_description: err.message }, 401)
       throw err
+    }
+    // Early answer (before the person creates a passkey); /api/enroll/verify checks again, serialized.
+    if (limitsPeople && (await isNewPerson(db.query, who.subject))) {
+      const refused = await signupRefusal(db.query, clientAddress(c, cfg.clientIpHeader))
+      if (refused) return refuseSignup(c, refused)
     }
     const options = await generateRegistrationOptions({
       rpName: "Aval",
@@ -469,7 +516,15 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
     const token = `avd_${randomToken(32)}`
     const deviceId = `dev_${randomToken(9)}`
     const subject = t.rows[0].subject
+    const source = clientAddress(c, cfg.clientIpHeader)
     const enrolled = await db.tx(async (q) => {
+      const isNew = await isNewPerson(q, subject)
+      if (isNew && limitsPeople) {
+        // One sign-up at a time across replicas: the counts below and the insert stay consistent.
+        await q("SELECT pg_advisory_xact_lock(7413004)")
+        const refused = await signupRefusal(q, source)
+        if (refused) return refused
+      }
       // Re-enrolling the same passkey refreshes its key; a credential id of ANOTHER subject is never
       // touched (it would hand that subject's identity to whoever enrolled).
       const up = await q(
@@ -482,9 +537,15 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
       if (!up.rows[0]) return false
       await q("INSERT INTO devices (id, token_hash, subject, credential_id, name) VALUES ($1,$2,$3,$4,$5)", [deviceId, sha256hex(token), subject, cred.id, name])
       await logEvent(q, null, "device_enrolled", { device_id: deviceId, credential_id: cred.id, name })
+      if (isNew && countsSignups) {
+        await q("DELETE FROM signups WHERE at < now() - interval '2 days'")
+        await q("INSERT INTO signups (source_sha256) VALUES ($1)", [sha256hex(`signup:${source}`)])
+      }
+      if (isNew) await emitter.person(q, "person.created", subject)
       return true
     })
-    if (!enrolled) {
+    if (enrolled && typeof enrolled === "object") return refuseSignup(c, enrolled)
+    if (enrolled === false) {
       await logEvent(db.query, null, "credential_conflict", { credential_id: cred.id, subject })
       return c.json({ error: "credential_conflict", error_description: "this passkey already belongs to another account" }, 409)
     }
@@ -969,6 +1030,8 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
   const agentBaseUrl = cfg.agentBaseUrl ?? (cfg.agentRoutes === "public" ? cfg.publicOrigin : cfg.internalHosts[0] ? `https://${cfg.internalHosts[0]}${base}` : null)
   const agentUrls = () => ({ agent_base_url: agentBaseUrl, mcp_url: agentBaseUrl ? `${agentBaseUrl}/mcp` : null })
 
+  const maxKeys = cfg.maxKeysPerPerson ?? MAX_AGENT_KEYS
+
   app.get("/api/agent-keys", async (c) => {
     const r = await db.query<{ id: string; name: string; created_at: Date; last_used_at: Date | null }>(
       "SELECT id, name, created_at, last_used_at FROM agent_credentials WHERE owner_subject = $1 AND revoked_at IS NULL ORDER BY created_at",
@@ -996,7 +1059,7 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
         [dev.subject, name],
       )
       if (n.rows[0]?.taken) return "taken" as const
-      if (Number(n.rows[0]?.n ?? 0) >= MAX_AGENT_KEYS) return "full" as const
+      if (Number(n.rows[0]?.n ?? 0) >= maxKeys) return "full" as const
       const r = await q<{ created_at: Date }>(
         "INSERT INTO agent_credentials (id, owner_subject, name, secret_sha256) VALUES ($1,$2,$3,$4) RETURNING created_at",
         [id, dev.subject, name, sha256hex(secret)],
@@ -1005,7 +1068,7 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
       return r.rows[0]!.created_at
     })
     if (created === "taken") return c.json({ error: "conflict", error_description: `you already have a key named ${name}` }, 409)
-    if (created === "full") return c.json({ error: "slow_down", error_description: `at most ${MAX_AGENT_KEYS} agent keys; revoke one first` }, 429)
+    if (created === "full") return c.json({ error: "slow_down", error_description: `at most ${maxKeys} agent keys; revoke one first` }, 429)
     return c.json({ id, name, secret, created_at: created.toISOString(), ...agentUrls() }, 201)
   })
 
@@ -1056,7 +1119,13 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
       return c.json({ error: "bad_signature", error_description: (err as Error).message }, 401)
     }
     if (!v.verified) return c.json({ error: "bad_signature" }, 401)
-    const deleted = await db.tx((q) => deletePerson(q, dev.subject))
+    const deleted = await db.tx(async (q) => {
+      const counts = await deletePerson(q, dev.subject)
+      // Same transaction: the operator learns of every completed deletion (e.g. to delete the identity at the provider).
+      await emitter.person(q, "person.deleted", dev.subject)
+      return counts
+    })
+    push.kick() // deliver the webhook now
     return c.json({ ok: true, deleted })
   })
 
@@ -1066,10 +1135,12 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
     publicOrigin: cfg.publicOrigin,
     agentAuth: agentAuth as MiddlewareHandler,
     maxHolds: cfg.maxHoldsPerClient,
+    personRequestsPerHour: cfg.personRequestsPerHour,
     expireIfDue,
     applyResult,
   })
   mountMcp(app, { service: v2, agentAuth: agentAuth as MiddlewareHandler, version: cfg.version })
+  mountPages(app, { pagesDir: cfg.pagesDir, basePath: base })
   if (deps.webDir) mountWeb(app, { webDir: deps.webDir, basePath: base })
 
   return app

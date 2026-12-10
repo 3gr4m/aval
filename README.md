@@ -72,6 +72,13 @@ agent keys; requests opened with a person's agent key (or, for the instance cred
 owner's) go to that person alone. There are no accounts or tenants to manage beyond the identity
 provider: one server, one database ([docs/config.md](docs/config.md#people-and-ownership)).
 
+To open sign-up to anyone (`AVAL_OPEN_SIGNUP=true`), the instance has optional guards, all off
+unless set: a cap on people and on new people per day and per network, requests per person per
+hour, agent keys per person, a retention period for finished requests, your Terms and Privacy
+Policy pages (shown on the sign-in screen), and `person.created` / `person.deleted` webhooks so
+your identity provider can follow sign-ups and account deletions
+([docs/config.md](docs/config.md#opening-sign-up)).
+
 A Docker Swarm example (stock Node image, the built `dist/` on a host directory, configuration in
 Docker secrets) is in [examples/docker-swarm](examples/docker-swarm).
 

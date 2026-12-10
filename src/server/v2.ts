@@ -465,6 +465,8 @@ export interface V2Context {
   agentAuth: MiddlewareHandler
   /** Concurrent holds per requester credential (default MAX_HOLDS_PER_CLIENT). */
   maxHolds?: number
+  /** Requests opened per person per rolling hour, across all their credentials (absent = no limit). */
+  personRequestsPerHour?: number
   expireIfDue(row: DecisionRow): Promise<DecisionRow>
   applyResult(id: string, body: Record<string, unknown>, where: { client?: string; owner?: string }): Promise<V2Outcome>
 }
@@ -531,7 +533,7 @@ function invalid(description: string, status: 400 | 403 | 404 | 409 | 429 = 400,
 
 /** Renders an outcome as the HTTP response (pending answers carry Retry-After). */
 function respond(c: Context, out: V2Outcome) {
-  if (out.status === 202 && typeof out.body.retry_after === "number") c.header("retry-after", String(out.body.retry_after))
+  if ((out.status === 202 || out.status === 429) && typeof out.body.retry_after === "number") c.header("retry-after", String(out.body.retry_after))
   return c.json(out.body, out.status)
 }
 
@@ -730,11 +732,29 @@ export function createV2Service(ctx: V2Context): V2Service {
       }
     }
 
+    const perHour = ctx.personRequestsPerHour
     const row = await db.tx(async (q) => {
+      if (perHour) {
+        // Counted in the database (all replicas see it), serialized per person. Standing approvals
+        // (which reach nobody) neither count nor get refused: they returned above.
+        await q("SELECT pg_advisory_xact_lock(hashtext($1))", [`person-requests:${who.owner}`])
+        const n = await q<{ n: string | number; oldest: Date | null }>(
+          `SELECT count(*) AS n, min(created_at) AS oldest FROM decisions
+            WHERE owner_subject = $1 AND created_at > now() - interval '1 hour' AND decided_via IS DISTINCT FROM 'standing'`,
+          [who.owner],
+        )
+        if (Number(n.rows[0]?.n ?? 0) >= perHour) {
+          const oldest = n.rows[0]?.oldest ? new Date(n.rows[0].oldest).getTime() : Date.now()
+          return { retryAfter: Math.max(Math.ceil((oldest + 3600_000 - Date.now()) / 1000), 1) }
+        }
+      }
       const row = await insert(q, who, p, { secret })
       await emitter.decision(q, "decision.pending", row)
       return row
     })
+    if ("retryAfter" in row) {
+      return { status: 429, body: { error: "slow_down", error_description: `limit of ${perHour} requests per hour for this person (all agent keys together); retry in ${row.retryAfter} s`, retry_after: row.retryAfter } }
+    }
     push.kick()
     if (secret) return { status: 202, body: { id: row.id, state: "pending", callback_secret: secret, ...urlOf(row.id) } }
     return hold(row, p.wait, opts.signal)

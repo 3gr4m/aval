@@ -9,7 +9,8 @@ import type { Db } from "./db.js"
 import { randomToken } from "./util.js"
 import type { DecisionRow } from "./views.js"
 
-export const WEBHOOK_EVENTS = [
+/** Request events: what a destination without `events` receives. */
+export const DECISION_EVENTS = [
   "decision.pending",
   "batch.decided",
   "decision.executed",
@@ -17,7 +18,11 @@ export const WEBHOOK_EVENTS = [
   "decision.expired",
   "decision.cancelled",
 ] as const
+/** Person events (sign-up, account deletion): only to destinations that list them in `events`. */
+export const PERSON_EVENTS = ["person.created", "person.deleted"] as const
+export const WEBHOOK_EVENTS = [...DECISION_EVENTS, ...PERSON_EVENTS] as const
 export type WebhookEvent = (typeof WEBHOOK_EVENTS)[number]
+export type PersonEvent = (typeof PERSON_EVENTS)[number]
 /** Events that no longer fire (API v1): accepted in `events` and dropped, so an old config still loads. */
 export const REMOVED_EVENTS = ["decision.escalated"]
 
@@ -50,7 +55,7 @@ export function parseWebhooks(raw: string | undefined, env: Record<string, strin
     if (!/^https?:\/\//.test(url)) throw new WebhookConfigError(`${id}: an http(s) url is required`)
     const secret = typeof h.secret === "string" ? h.secret : typeof h.secret_env === "string" ? env[h.secret_env] : undefined
     if (!secret) throw new WebhookConfigError(`${id}: the secret is missing (secret or secret_env)`)
-    const events = ((Array.isArray(h.events) ? h.events : WEBHOOK_EVENTS) as string[]).filter((e) => !REMOVED_EVENTS.includes(e))
+    const events = ((Array.isArray(h.events) ? h.events : DECISION_EVENTS) as string[]).filter((e) => !REMOVED_EVENTS.includes(e))
     for (const e of events) if (!(WEBHOOK_EVENTS as readonly string[]).includes(e)) throw new WebhookConfigError(`${id}: unknown event ${e}`)
     return {
       id,
@@ -101,9 +106,14 @@ export function decisionData(r: DecisionRow, publicOrigin: string, includeAction
 
 export interface Emitter {
   /** Enqueues (in transaction `q`) an event of a request. */
-  decision(q: Db["query"], type: Exclude<WebhookEvent, "batch.decided">, row: DecisionRow): Promise<void>
+  decision(q: Db["query"], type: Exclude<WebhookEvent, "batch.decided" | PersonEvent>, row: DecisionRow): Promise<void>
   /** Enqueues a `batch.decided` (each destination receives only the items from the origins it subscribes to). */
   batch(q: Db["query"], batchId: string, rows: DecisionRow[]): Promise<void>
+  /**
+   * Enqueues a person event: `{subject, <created_at|deleted_at>}` and nothing else about the person.
+   * Not filtered by `origins` (a person has none).
+   */
+  person(q: Db["query"], type: PersonEvent, subject: string): Promise<void>
 }
 
 export function createEmitter(hooks: WebhookConfig[], publicOrigin: string): Emitter {
@@ -122,6 +132,11 @@ export function createEmitter(hooks: WebhookConfig[], publicOrigin: string): Emi
         const mine = rows.filter((r) => wants(h, "batch.decided", r.client))
         if (mine.length) await enqueue(q, h, "batch.decided", null, { batch_id: batchId, decided_via: mine[0]!.decided_via ?? "passkey", items: mine.map((r) => decisionData(r, publicOrigin, !!h.include_action)) })
       }
+    },
+    async person(q, type, subject) {
+      const at = new Date().toISOString()
+      const data = { subject, [type === "person.created" ? "created_at" : "deleted_at"]: at }
+      for (const h of hooks) if (h.events.includes(type)) await enqueue(q, h, type, null, data)
     },
   }
 }
