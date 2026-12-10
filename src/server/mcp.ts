@@ -335,6 +335,15 @@ export interface McpMount {
 export function mountMcp(app: Hono<any>, { service, agentAuth, version }: McpMount): void {
   app.use("/mcp", agentAuth)
   app.post("/mcp", async (c) => {
+    // One message per HTTP request: JSON-RPC batches (removed from MCP in 2025-06-18) would let one
+    // request (one hit of each rate limit) carry many tool calls.
+    let parsed: unknown
+    try {
+      parsed = await c.req.raw.clone().json()
+    } catch {
+      parsed = undefined // not JSON: the transport answers with a parse error
+    }
+    if (Array.isArray(parsed)) return c.json({ jsonrpc: "2.0", error: { code: -32600, message: "Invalid Request: batches are not supported, send one message per request" }, id: null }, 400)
     const signal = c.req.raw.signal
     const server = createMcpServer(service, c.get("requester") as Requester, { version, signal })
     // Stateless (no session id): every POST carries everything it needs.

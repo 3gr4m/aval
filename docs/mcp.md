@@ -10,7 +10,7 @@ receipts and result object.
 | | |
 |---|---|
 | URL | `https://<an AVAL_INTERNAL_HOSTS host>/mcp` (or `<AVAL_PUBLIC_ORIGIN>/mcp` with `AVAL_AGENT_ROUTES=public`) |
-| Transport | Streamable HTTP, **stateless** (no session id; `POST` only, `GET`/`DELETE` answer 405) |
+| Transport | Streamable HTTP, **stateless** (no session id; `POST` only, `GET`/`DELETE` answer 405). One JSON-RPC message per request: batches (arrays) answer `400` (`-32600`) |
 | Auth | `Authorization: Bearer <secret>`: the requester credential of the API v2 (`AVAL_CLIENT_SECRET_<NAME>`, or an agent key `avk_…` created in the PWA Settings; see [config.md](config.md)). Requests belong to the credential's owner |
 | Host rule | like `/v2/*`: on the hosts in `AVAL_INTERNAL_HOSTS` (404 elsewhere), and on the public origin with `AVAL_AGENT_ROUTES=public` |
 
