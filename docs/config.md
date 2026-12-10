@@ -82,7 +82,8 @@ on the device. The signing passkey (or an enrolled watch key) is only needed to 
    their own in the PWA (Settings → Agent keys, `GET/POST /api/agent-keys`,
    `POST /api/agent-keys/:id/revoke`): an `avk_…` secret shown once, stored as its sha256, at most 20
    live per person (`AVAL_MAX_KEYS_PER_PERSON`), named `a-z0-9-` (names of env credentials, `AVAL_POLICY` clients, resource
-   servers and webhook origins are reserved). They use the `default_client` limits of `AVAL_POLICY`.
+   servers, resource-server origins and webhook origins are reserved; a key whose name becomes
+   reserved later is refused with `401`). They use the `default_client` limits of `AVAL_POLICY`.
 4. Account deletion: `POST /api/me/delete/options` then `POST /api/me/delete` with a fresh assertion
    of the person's passkey deletes their devices, passkeys, agent keys, requests (with receipts,
    events, standing approvals and callback deliveries), every webhook delivery about them whatever

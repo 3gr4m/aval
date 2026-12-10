@@ -437,3 +437,64 @@ describe("account deletion leaves nothing of the person behind", () => {
     expect(await count(w, "SELECT count(*) AS n FROM events WHERE decision_id IS NULL")).toBe(0)
   })
 })
+
+describe("smaller hardening", () => {
+  it("replaying another person's batch signature does not return their batch", async () => {
+    const w = await world()
+    const alice = await enroll(w.app, "alice")
+    const mallory = await enroll(w.app, "mallory")
+    const r = await call(w.app, "POST", "/v2/requests", { token: SECRET, body: job("Alice job") })
+    const out = await approve(w, alice, [r.body.id])
+    const sig = (await w.db.query<{ assertion: any }>("SELECT assertion FROM batches WHERE id = $1", [out.batch_id])).rows[0]!.assertion.response.signature
+    const replay = await w.as(mallory)("POST", "/api/batches", { items: [{ id: r.body.id, granted: {} }], webauthn: { id: "x", response: { signature: sig } } })
+    expect(replay.status).not.toBe(200)
+    expect(JSON.stringify(replay.body)).not.toContain(out.batch_id)
+    // the owner's own replay is still idempotent
+    const again = await w.as(alice)("POST", "/api/batches", { items: [{ id: r.body.id, granted: {} }], webauthn: { id: "x", response: { signature: sig } } })
+    expect(again.body.batch_id).toBe(out.batch_id)
+  })
+
+  it("a key whose name became reserved later stops working; resource-server origins are reserved", async () => {
+    const w = await world()
+    const bob = await enroll(w.app, "bob")
+    const key = await newKey(w, bob, "coordinator")
+    expect((await call(w.app, "POST", "/v2/requests", { token: key.secret, body: job() })).status).toBe(202)
+    // the operator adds a resource server serving "coordinator" and restarts
+    const { privateKey } = await generateKeyPair("EdDSA", { extractable: true })
+    const app = createApp({
+      db: w.db,
+      signer: await receiptSigner({ ...(await exportJWK(privateKey)), kid: "t2" }, ORIGIN),
+      policy: new Policy({ default_client: { per_hour: 1000, max_pending: 1000 }, resource_servers: { gateway: { types: ["aval_action"], origins: ["coordinator"] } } }),
+      identity: { verify: async (t: string) => ({ subject: t.slice(3) }) },
+      push: { kick() {}, sendToDevice: async () => 0, allowedEndpoint: () => true },
+      cfg: { publicOrigin: ORIGIN, rpId: RP, internalHosts: [INT], clients: new Map(), defaultOwner: "alice", openSignup: true, oidc: { issuer: "https://z", clientId: "c" }, vapidPublicKey: null, version: "test", agentRoutes: "public" },
+    })
+    expect((await call(app, "POST", "/v2/requests", { token: key.secret, body: job() })).status).toBe(401)
+    expect((await call(app, "POST", "/api/agent-keys", { token: bob.token, body: { name: "coordinator" } })).status).toBe(400)
+  })
+
+  it("a webhook destination filtered by origins only receives the default owner's requests", async () => {
+    const hooks = parseWebhooks(JSON.stringify([{ id: "ops", url: "https://hook.test/ops", secret: "s", origins: ["agent-one", "laptop"] }]))
+    const w = await world({}, { emitter: createEmitter(hooks, ORIGIN, { defaultOwner: "alice" }) })
+    const bob = await enroll(w.app, "bob")
+    const key = await newKey(w, bob, "laptop")
+    await call(w.app, "POST", "/v2/requests", { token: key.secret, body: job("Bob job") })
+    await call(w.app, "POST", "/v2/requests", { token: SECRET, body: job("Alice job") })
+    const bodies = (await w.db.query<{ body: string }>("SELECT body FROM webhook_deliveries")).rows.map((r) => r.body)
+    expect(bodies.some((b) => b.includes("Alice job"))).toBe(true)
+    expect(bodies.some((b) => b.includes("Bob job"))).toBe(false)
+  })
+
+  it("agent keys record their last use at most once a minute", async () => {
+    const w = await world()
+    const bob = await enroll(w.app, "bob")
+    const key = await newKey(w, bob, "k")
+    await call(w.app, "GET", "/v2/requests", { token: key.secret })
+    const first = (await w.db.query<{ t: Date }>("SELECT last_used_at AS t FROM agent_credentials WHERE id = $1", [key.id])).rows[0]!.t
+    expect(first).toBeTruthy()
+    await new Promise((r) => setTimeout(r, 20))
+    await call(w.app, "GET", "/v2/requests", { token: key.secret })
+    const second = (await w.db.query<{ t: Date }>("SELECT last_used_at AS t FROM agent_credentials WHERE id = $1", [key.id])).rows[0]!.t
+    expect(second.getTime()).toBe(first.getTime())
+  })
+})
