@@ -399,10 +399,11 @@ webhook-signature: v1,<base64(HMAC-SHA256(secret, "<id>.<timestamp>.<body>"))>
 ```
 
 The secret is per request: `callback_secret` (`whsec_<base64>`, the key is the decoded bytes) in the
-`202` of the POST. Keep it with the request id. Any 2xx is success; anything else (including a
-redirect, which is never followed) is retried after 30 s, 2 min, 10 min, 1 h, 3 h, 6 h and 12 h,
-then given up. The body is fixed on the first attempt, so retries send the same bytes (and the same
-receipt).
+`202` of the POST. Keep it with the request id. Answer within 5 s (each attempt times out then).
+Any 2xx is success; any other status (including a redirect, which is never followed) is retried
+after 30 s, 2 min, 10 min, 1 h, 3 h, 6 h and 12 h, then given up. A destination that never answers
+(timeout, connection refused, no DNS) is given up after 3 attempts. The body is fixed on the first
+attempt, so retries send the same bytes (and the same receipt).
 
 SSRF guard: by default only `https` URLs whose host resolves to public addresses (no loopback,
 private, link-local, CGNAT, reserved or multicast ranges, no credentials in the URL), checked when

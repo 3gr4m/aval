@@ -21,8 +21,14 @@ const emitter = createEmitter(cfg.webhooks, cfg.publicOrigin)
 const signer = await receiptSigner(cfg.receiptKeyJwk, cfg.publicOrigin)
 const hooks = createDeliverer({ db, hooks: cfg.webhooks })
 const callbacks = createCallbackDeliverer({ db, receipts: createReceipts(db, signer), allowPrivate: cfg.callbackAllowPrivate, publicOrigin: cfg.publicOrigin })
-// One delivery round for both outboxes: instance webhooks and v2 per-request callbacks.
-const deliverer = { deliverDue: async () => (await hooks.deliverDue()) + (await callbacks.deliverDue()) }
+// Each notification round also delivers both outboxes. Callbacks (destinations chosen by people) run
+// on their own, not awaited by the round: slow callback URLs never delay notifications or webhooks.
+const deliverer = {
+  deliverDue: async () => {
+    void callbacks.deliverDue().catch((err) => console.error("callbacks:", (err as Error).message))
+    return hooks.deliverDue()
+  },
+}
 const notifier = createNotifier({ db, vapid: cfg.vapid, apns: cfg.apns ? createApns(cfg.apns) : null, emitter, deliverer, cfg: cfg.notify, basePath: base, retentionDays: cfg.retentionDays })
 const app = createApp({
   db,
