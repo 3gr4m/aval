@@ -65,7 +65,7 @@ async function instance(base: string): Promise<Instance> {
   const pushes: PushPayload[] = []
   const app = createApp({
     db,
-    cfg: { publicOrigin, rpId: RP, internalHosts: [INT], clients: new Map([["agent-one", SECRET]]), oidc: { issuer: "https://idp.test", clientId: "c" }, vapidPublicKey: null, appleAppIds: ["TEAM.app"], version: "test" },
+    cfg: { publicOrigin, rpId: RP, internalHosts: [INT], clients: new Map([["agent-one", SECRET]]), defaultOwner: "approver", oidc: { issuer: "https://idp.test", clientId: "c" }, vapidPublicKey: null, appleAppIds: ["TEAM.app"], version: "test" },
     signer: await receiptSigner({ ...(await exportJWK(privateKey)), kid: `k${base}` }, publicOrigin),
     identity: { verify: async (t: string) => { if (t !== "id-token-ok") throw new IdentityError("no"); return { subject: "approver" } } },
     push: { kick: () => {}, sendToDevice: async (_id, p) => { pushes.push(p); return 1 }, allowedEndpoint: () => true },

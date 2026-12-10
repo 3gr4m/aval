@@ -2,7 +2,7 @@
 // Identity of the approver: any OIDC provider. It only authorizes device ENROLLMENT (day to day, the
 // device token + the Aval passkey are what count). The id_token is checked locally against the
 // provider's JWKS (signature, issuer, audience, age) and the subject against the list of who may
-// approve. It never calls the provider's API with the token.
+// approve (unless AVAL_OPEN_SIGNUP lets any subject of the issuer in). It never calls the provider's API with the token.
 import { createRemoteJWKSet, jwtVerify } from "jose"
 
 export interface IdentityVerifier {
@@ -20,6 +20,8 @@ export interface OidcConfig {
   clientId: string
   allowedSubjects: string[]
   maxAgeS: number
+  /** AVAL_OPEN_SIGNUP: any subject of the issuer may enroll (the allow-list is not checked). */
+  openSignup?: boolean
 }
 
 export function oidcVerifier(cfg: OidcConfig): IdentityVerifier {
@@ -48,7 +50,8 @@ export function oidcVerifier(cfg: OidcConfig): IdentityVerifier {
       // The token answers THIS login of this browser (a token captured elsewhere does not carry its nonce).
       if (payload.nonce !== nonce) throw new IdentityError("id_token refused: nonce does not match; sign in again")
       const subject = String(payload.sub ?? "")
-      if (!cfg.allowedSubjects.includes(subject)) throw new IdentityError("this account cannot approve on this instance")
+      if (!subject) throw new IdentityError("id_token refused: no subject")
+      if (!cfg.openSignup && !cfg.allowedSubjects.includes(subject)) throw new IdentityError("this account cannot approve on this instance")
       return { subject, name: typeof payload.name === "string" ? payload.name : undefined }
     },
   }

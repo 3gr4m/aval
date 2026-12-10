@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Notifications: Web Push/APNs according to the request's `notify` (`now` right away, `later` in the
-// digest), expiry, and delivery of webhooks and callbacks. One replica at a time runs the notification
+// digest), per person (each owner's requests go to that owner's devices only, with their own digest),
+// expiry, and delivery of webhooks and callbacks. One replica at a time runs the notification
 // round (advisory lock); webhook delivery tolerates several (SKIP LOCKED).
 import * as webpush from "web-push"
 import type { ApnsEnv, ApnsSender } from "./apns.js"
@@ -54,6 +55,7 @@ export function allowedPushEndpoint(endpoint: string): boolean {
 interface OpenRow {
   id: string
   client: string
+  owner_subject: string
   binding_message: string
   created_at: Date
   notified_at: Date | null
@@ -71,7 +73,7 @@ export const wantsNow = (r: Pick<OpenRow, "notify" | "urgency">): boolean => (r.
  * Decides whether the notification round pushes now. Exported for tests.
  * Any `now` request not yet notified: right away. Only `later`: at the digest hours (or after 12 h).
  */
-export function pushDue(unnotified: OpenRow[], now: Date, cfg: Pick<NotifyConfig, "tz" | "digestHours"> = DEFAULT_NOTIFY): boolean {
+export function pushDue(unnotified: Omit<OpenRow, "owner_subject">[], now: Date, cfg: Pick<NotifyConfig, "tz" | "digestHours"> = DEFAULT_NOTIFY): boolean {
   if (unnotified.length === 0) return false
   if (unnotified.some(wantsNow)) return true
   const hour = Number(new Intl.DateTimeFormat("en-US", { hour: "numeric", hourCycle: "h23", timeZone: cfg.tz }).format(now))
@@ -134,19 +136,21 @@ export function createNotifier(opts: {
     }
   }
 
-  async function sendAll(payload: PushPayload, urgent: boolean, deviceId?: string): Promise<number> {
+  /** Pushes to one device, or to every device of one person (`to.subject`). Never to everyone. */
+  async function sendAll(payload: PushPayload, urgent: boolean, to: { deviceId: string } | { subject: string }): Promise<number> {
+    const [where, arg] = "deviceId" in to ? ["d.id = $1", to.deviceId] : ["d.subject = $1", to.subject]
     const subs = await db.query<{ endpoint: string; keys: { p256dh: string; auth: string } }>(
       `SELECT s.endpoint, s.keys FROM push_subscriptions s JOIN devices d ON d.id = s.device_id
-        WHERE d.revoked_at IS NULL ${deviceId ? "AND d.id = $1" : ""}`,
-      deviceId ? [deviceId] : [],
+        WHERE d.revoked_at IS NULL AND ${where}`,
+      [arg],
     )
     let ok = 0
     for (const s of subs.rows) if (await send(s, payload, urgent)) ok++
     if (apns) {
       const tokens = await db.query<{ token: string; env: ApnsEnv }>(
         `SELECT t.token, t.env FROM apns_tokens t JOIN devices d ON d.id = t.device_id
-          WHERE d.revoked_at IS NULL ${deviceId ? "AND d.id = $1" : ""}`,
-        deviceId ? [deviceId] : [],
+          WHERE d.revoked_at IS NULL AND ${where}`,
+        [arg],
       )
       for (const t of tokens.rows) {
         const r = await apns.send(t.token, t.env, payload, urgent).catch((e) => ({ ok: false, gone: false, status: 0, reason: (e as Error).message }))
@@ -166,24 +170,29 @@ export function createNotifier(opts: {
       const lock = await q<{ ok: boolean }>("SELECT pg_try_advisory_xact_lock(7413002) AS ok")
       if (!lock.rows[0]!.ok) return null
       await expireDue(q, emitter, { now })
+      // Unowned rows (from before ownership, on an instance without a default owner) notify nobody.
       const open = await q<OpenRow>(
-        "SELECT id, client, binding_message, urgency, notify, created_at, notified_at, delivered_at FROM decisions WHERE state IN ('pending','delivered') ORDER BY created_at",
+        "SELECT id, client, owner_subject, binding_message, urgency, notify, created_at, notified_at, delivered_at FROM decisions WHERE state IN ('pending','delivered') AND owner_subject IS NOT NULL ORDER BY created_at",
       )
-      const unnotified = open.rows.filter((r) => !r.notified_at && !r.delivered_at)
-      let push: { payload: PushPayload; urgent: boolean; ids: string[] } | null = null
-      if (pushDue(unnotified, now, cfg)) {
-        const waiting = open.rows.filter((r) => !r.delivered_at)
+      const byOwner = new Map<string, OpenRow[]>()
+      for (const r of open.rows) byOwner.set(r.owner_subject, [...(byOwner.get(r.owner_subject) ?? []), r])
+      const pushes: { subject: string; payload: PushPayload; urgent: boolean; ids: string[] }[] = []
+      for (const [subject, rows] of byOwner) {
+        const unnotified = rows.filter((r) => !r.notified_at && !r.delivered_at)
+        if (!pushDue(unnotified, now, cfg)) continue
+        const waiting = rows.filter((r) => !r.delivered_at)
         const { title, body } = summarize(waiting, cfg.showTitle ?? true)
         // A single decision: tapping the notification opens it directly (the SW navigates the PWA to /d/<id>).
         const url = waiting.length === 1 ? `${opts.basePath ?? ""}/d/${waiting[0]!.id}` : `${opts.basePath ?? ""}/`
-        push = { payload: { title, body, url, tag: "aval-inbox", count: open.rows.length }, urgent: unnotified.some(wantsNow), ids: unnotified.map((r) => r.id) }
-        await q("UPDATE decisions SET notified_at = $2 WHERE id = ANY($1)", [push.ids, now])
+        const p = { subject, payload: { title, body, url, tag: "aval-inbox", count: rows.length }, urgent: unnotified.some(wantsNow), ids: unnotified.map((r) => r.id) }
+        await q("UPDATE decisions SET notified_at = $2 WHERE id = ANY($1)", [p.ids, now])
+        pushes.push(p)
       }
-      return { push }
+      return { pushes }
     })
-    if (plan?.push) {
-      const sent = await sendAll(plan.push.payload, plan.push.urgent)
-      for (const id of plan.push.ids) await logEvent(db.query, id, "push", { sent })
+    for (const p of plan?.pushes ?? []) {
+      const sent = await sendAll(p.payload, p.urgent, { subject: p.subject })
+      for (const id of p.ids) await logEvent(db.query, id, "push", { sent })
     }
     await opts.deliverer.deliverDue()
   }
@@ -198,7 +207,7 @@ export function createNotifier(opts: {
         void safeTick()
       }, 2000)
     },
-    sendToDevice: (deviceId, payload) => sendAll(payload, false, deviceId),
+    sendToDevice: (deviceId, payload) => sendAll(payload, false, { deviceId }),
     allowedEndpoint: allowedPushEndpoint,
     tick,
     start() {

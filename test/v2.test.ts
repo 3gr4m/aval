@@ -130,7 +130,7 @@ beforeAll(async () => {
     push: { kick: () => {}, sendToDevice: async () => 0, allowedEndpoint: () => true },
     pollMs: 50,
   }
-  const cfg = { publicOrigin: ORIGIN, rpId: RP, internalHosts: [INT], clients: new Map([["agent-one", SECRET], ["agent-two", SECRET2], ["gw", "gateway-secret"]]), oidc: { issuer: "https://z", clientId: "c" }, vapidPublicKey: null, version: "test" }
+  const cfg = { publicOrigin: ORIGIN, rpId: RP, internalHosts: [INT], clients: new Map([["agent-one", SECRET], ["agent-two", SECRET2], ["gw", "gateway-secret"]]), oidc: { issuer: "https://z", clientId: "c" }, defaultOwner: "approver-sub", vapidPublicKey: null, version: "test" }
   app = createApp({ ...base, cfg: { ...cfg, callbackAllowPrivate: true } })
   strictApp = createApp({ ...base, cfg })
   deliverer = createCallbackDeliverer({ db, receipts: createReceipts(db, signer), allowPrivate: true })

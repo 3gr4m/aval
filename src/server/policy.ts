@@ -87,4 +87,14 @@ export class Policy {
   client(name: string): ClientPolicy {
     return this.clients.get(name) ?? this.defaults
   }
+
+  /** Credential names with their own entry under `clients`. */
+  get clientNames(): string[] {
+    return [...this.clients.keys()]
+  }
+
+  /** Limits of the credentials people create in the PWA (`default_client`; `clients.*` names env credentials). */
+  get defaultClient(): ClientPolicy {
+    return this.defaults
+  }
 }

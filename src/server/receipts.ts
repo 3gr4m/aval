@@ -66,6 +66,8 @@ export function createReceipts(db: Db, signer: ReceiptSigner) {
     const token = await signer.sign(
       {
         sub: watchDev?.subject ?? cred?.rows[0]?.subject ?? "unknown",
+        // the person the request belongs to (equal to `sub`: only the owner's devices can sign it)
+        owner: row.owner_subject ?? null,
         aud: row.client,
         azp: row.origin.agent_id ?? null,
         jti,

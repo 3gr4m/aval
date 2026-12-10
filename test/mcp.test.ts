@@ -114,7 +114,7 @@ beforeAll(async () => {
     push: { kick: () => {}, sendToDevice: async () => 0, allowedEndpoint: () => true },
     pollMs: 50,
   }
-  const cfg = { publicOrigin: ORIGIN, rpId: RP, internalHosts: [INT], clients: new Map([["agent-one", SECRET], ["agent-two", SECRET2]]), oidc: { issuer: "https://z", clientId: "c" }, vapidPublicKey: null, version: "test" }
+  const cfg = { publicOrigin: ORIGIN, rpId: RP, internalHosts: [INT], clients: new Map([["agent-one", SECRET], ["agent-two", SECRET2]]), oidc: { issuer: "https://z", clientId: "c" }, defaultOwner: "approver-sub", vapidPublicKey: null, version: "test" }
   app = createApp({ ...base, cfg })
   // a second app on the same database, served over real HTTP (loopback is its internal host)
   const served = createApp({ ...base, cfg: { ...cfg, internalHosts: ["127.0.0.1"] } })

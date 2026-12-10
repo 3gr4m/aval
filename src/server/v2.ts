@@ -33,6 +33,17 @@ const OPEN = ["pending", "delivered"]
 
 export class V2Error extends Error {}
 
+/**
+ * Who calls the agent routes: the credential name (`client`, the request's origin and the receipt's
+ * `aud`) and the person it belongs to (`owner`). `key` is the id of a credential created in the PWA
+ * (absent for the `AVAL_CLIENT_SECRET_<NAME>` ones, whose limits come from AVAL_POLICY by name).
+ */
+export interface Requester {
+  client: string
+  owner: string
+  key?: string
+}
+
 // ───────────────────────────── validation ─────────────────────────────
 
 function isJson(v: unknown, depth = 0): v is Json {
@@ -455,7 +466,7 @@ export interface V2Context {
   /** Concurrent holds per requester credential (default MAX_HOLDS_PER_CLIENT). */
   maxHolds?: number
   expireIfDue(row: DecisionRow): Promise<DecisionRow>
-  applyResult(id: string, body: Record<string, unknown>, where: { client?: string }): Promise<V2Outcome>
+  applyResult(id: string, body: Record<string, unknown>, where: { client?: string; owner?: string }): Promise<V2Outcome>
 }
 
 /** What a v2 operation answers: the HTTP status and the JSON body (HTTP and MCP render it their way). */
@@ -479,18 +490,22 @@ export interface V2ListFilters {
 
 /**
  * The v2 operations, independent of the transport: the HTTP routes (/v2/*) and the MCP tools (/mcp)
- * call these. `client` is the authenticated requester credential.
+ * call these. `who` is the authenticated requester credential and its owner: a requester only ever
+ * sees requests it opened, for that owner.
  */
 export interface V2Service {
   /** POST /v2/requests: validates, applies a standing approval or opens the request, then holds up to `wait`. */
-  open(client: string, raw: unknown, opts?: { signal?: AbortSignal }): Promise<V2Outcome>
+  open(who: Requester, raw: unknown, opts?: { signal?: AbortSignal }): Promise<V2Outcome>
   /** GET /v2/requests/:id: holds up to `waitS` seconds (0 = plain read). */
-  read(client: string, id: string, waitS: number, opts?: { signal?: AbortSignal }): Promise<V2Outcome>
+  read(who: Requester, id: string, waitS: number, opts?: { signal?: AbortSignal }): Promise<V2Outcome>
   /** GET /v2/requests: the requester's own requests, newest first. */
-  list(client: string, filters: V2ListFilters): Promise<V2Outcome>
-  cancel(client: string, id: string): Promise<V2Outcome>
-  result(client: string, id: string, body: Record<string, unknown>): Promise<V2Outcome>
+  list(who: Requester, filters: V2ListFilters): Promise<V2Outcome>
+  cancel(who: Requester, id: string): Promise<V2Outcome>
+  result(who: Requester, id: string, body: Record<string, unknown>): Promise<V2Outcome>
 }
+
+/** The requester of a stored row (its credential name and owner). */
+const requesterOf = (row: DecisionRow): Requester => ({ client: row.client, owner: row.owner_subject ?? "" })
 
 interface StandingRow {
   id: string
@@ -524,6 +539,7 @@ function respond(c: Context, out: V2Outcome) {
 export function mountV2(app: Hono<any>, ctx: V2Context): V2Service {
   const service = createV2Service(ctx)
   app.use("/v2/*", ctx.agentAuth)
+  const who = (c: Context) => c.get("requester") as Requester
   app.post("/v2/requests", async (c) => {
     let raw: unknown
     try {
@@ -531,19 +547,19 @@ export function mountV2(app: Hono<any>, ctx: V2Context): V2Service {
     } catch {
       return respond(c, invalid("body must be JSON"))
     }
-    return respond(c, await service.open(c.get("client") as string, raw, { signal: c.req.raw.signal }))
+    return respond(c, await service.open(who(c), raw, { signal: c.req.raw.signal }))
   })
   app.get("/v2/requests", async (c) => {
     const q = c.req.query()
     const executed = q.executed === "true" ? true : q.executed === "false" ? false : undefined
-    return respond(c, await service.list(c.get("client") as string, { state: q.state, session: q.session, ref: q.ref, executed, limit: q.limit === undefined ? undefined : Number(q.limit) }))
+    return respond(c, await service.list(who(c), { state: q.state, session: q.session, ref: q.ref, executed, limit: q.limit === undefined ? undefined : Number(q.limit) }))
   })
   app.get("/v2/requests/:id", async (c) => {
     const w = Number(c.req.query("wait") ?? 0)
-    return respond(c, await service.read(c.get("client") as string, c.req.param("id"), Number.isFinite(w) ? w : 0, { signal: c.req.raw.signal }))
+    return respond(c, await service.read(who(c), c.req.param("id"), Number.isFinite(w) ? w : 0, { signal: c.req.raw.signal }))
   })
-  app.post("/v2/requests/:id/cancel", async (c) => respond(c, await service.cancel(c.get("client") as string, c.req.param("id"))))
-  app.post("/v2/requests/:id/result", async (c) => respond(c, await service.result(c.get("client") as string, c.req.param("id"), await readBody(c))))
+  app.post("/v2/requests/:id/cancel", async (c) => respond(c, await service.cancel(who(c), c.req.param("id"))))
+  app.post("/v2/requests/:id/result", async (c) => respond(c, await service.result(who(c), c.req.param("id"), await readBody(c))))
   mountStanding(app, ctx)
   return service
 }
@@ -553,8 +569,8 @@ export function createV2Service(ctx: V2Context): V2Service {
   const urlOf = (id: string) => (ctx.publicOrigin ? { url: `${ctx.publicOrigin}/d/${id}` } : {})
   const result = (row: DecisionRow) => v2Result(row, receipts, ctx.publicOrigin)
 
-  async function load(id: string, client: string): Promise<DecisionRow | null> {
-    const r = await db.query<DecisionRow>("SELECT * FROM decisions WHERE id = $1 AND client = $2 AND api_version = 2", [id.toUpperCase(), client])
+  async function load(id: string, who: Requester): Promise<DecisionRow | null> {
+    const r = await db.query<DecisionRow>("SELECT * FROM decisions WHERE id = $1 AND client = $2 AND owner_subject = $3 AND api_version = 2", [id.toUpperCase(), who.client, who.owner])
     return r.rows[0] ?? null
   }
 
@@ -567,7 +583,7 @@ export function createV2Service(ctx: V2Context): V2Service {
    * `maxHolds` calls gets a plain read (pending answers carry retry_after 5).
    */
   async function hold(row: DecisionRow, waitS: number, signal?: AbortSignal): Promise<V2Outcome> {
-    const client = row.client
+    const client = `${row.owner_subject ?? ""}\n${row.client}` // holds count per credential of each person
     const held = holds.get(client) ?? 0
     if (waitS > 0 && held >= maxHolds) waitS = 0
     if (waitS > 0) holds.set(client, held + 1)
@@ -576,7 +592,7 @@ export function createV2Service(ctx: V2Context): V2Service {
       row = await ctx.expireIfDue(row)
       while (OPEN.includes(row.state) && Date.now() < deadline && !signal?.aborted) {
         await sleep(Math.min(ctx.pollMs, Math.max(deadline - Date.now(), 0)))
-        row = await ctx.expireIfDue((await load(row.id, row.client))!)
+        row = await ctx.expireIfDue((await load(row.id, requesterOf(row)))!)
       }
       if (OPEN.includes(row.state)) return { status: 202, body: { id: row.id, kind: row.kind, state: "pending", retry_after: waitS > 0 ? 0 : 5, ...urlOf(row.id) } }
       return { status: 200, body: await result(row) }
@@ -590,9 +606,10 @@ export function createV2Service(ctx: V2Context): V2Service {
   }
 
   /** Columns of a new v2 decision row; returns the inserted row. */
-  async function insert(q: Db["query"], client: string, p: V2Request, extra: { secret: string | null; approved?: { granted: Granted; by: Record<string, unknown> } }): Promise<DecisionRow> {
+  async function insert(q: Db["query"], who: Requester, p: V2Request, extra: { secret: string | null; approved?: { granted: Granted; by: Record<string, unknown> } }): Promise<DecisionRow> {
     const seq = await q<{ n: string }>("SELECT nextval('decision_seq') AS n")
     const id = `D-${seq.rows[0]!.n}`
+    const client = who.client
     const origin = { ...p.origin, client }
     const nonce = randomToken(16)
     const refs = p.refs.length ? p.refs : undefined
@@ -602,32 +619,33 @@ export function createV2Service(ctx: V2Context): V2Service {
     const r = await q<DecisionRow>(
       `INSERT INTO decisions (id, auth_req_id, client, origin, binding_message, context_md, authorization_details, urgency, group_id, group_title,
                               risk, nonce, request_hash, state, expires_at, refs, api_version, kind, notify, callback_url, callback_secret,
-                              decision, granted, decided_at, decided_via, decided_by)
+                              decision, granted, decided_at, decided_via, decided_by, owner_subject)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14, now() + make_interval(secs => $15), $16, 2, $17, $18, $19, $20,
-               $21, $22, CASE WHEN $21::text IS NULL THEN NULL ELSE now() END, $23, $24)
+               $21, $22, CASE WHEN $21::text IS NULL THEN NULL ELSE now() END, $23, $24, $25)
        RETURNING *`,
       [id, randomToken(24), client, JSON.stringify(origin), p.title, p.context, JSON.stringify(p.details), p.notify === "later" ? "low" : "normal",
         p.group?.id ?? null, p.group?.title ?? null, JSON.stringify(NEUTRAL_RISK), nonce, hash, a ? a.granted.decision : "pending", p.expires_in,
         refs ? JSON.stringify(refs) : null, p.kind, p.notify, p.callback, extra.secret,
-        a ? a.granted.decision : null, a ? JSON.stringify(a.granted) : null, a ? "standing" : null, a ? JSON.stringify(a.by) : null],
+        a ? a.granted.decision : null, a ? JSON.stringify(a.granted) : null, a ? "standing" : null, a ? JSON.stringify(a.by) : null, who.owner],
     )
     await logEvent(q, id, "opened", { client, agent_id: origin.agent_id, api: 2, kind: p.kind, notify: p.notify })
     return r.rows[0]!
   }
 
   /**
-   * Standing approval: an active record of this requester with exactly this kind + tool + input
+   * Standing approval: an active record of this requester (and owner) with exactly this kind + tool + input
    * approves the request at once. The use is taken atomically (the UPDATE re-checks uses/expiry/
    * revocation under the row lock), so concurrent requests never exceed the uses. Returns null when
    * nothing matches (or the last use was just taken): the request then goes to the approver.
    */
-  async function useStanding(client: string, p: V2Request, secret: string | null): Promise<DecisionRow | null> {
+  async function useStanding(who: Requester, p: V2Request, secret: string | null): Promise<DecisionRow | null> {
+    const client = who.client
     const d = p.details[0] as ActionDetail
     const hash = await standingHash(p.kind, d)
     const cands = await db.query<StandingRow>(
-      `SELECT * FROM standing_approvals WHERE client = $1 AND hash = $2 AND revoked_at IS NULL
+      `SELECT * FROM standing_approvals WHERE client = $1 AND hash = $2 AND owner_subject = $3 AND revoked_at IS NULL
           AND (expires_at IS NULL OR expires_at > now()) AND (uses_left IS NULL OR uses_left > 0) ORDER BY created_at`,
-      [client, hash],
+      [client, hash, who.owner],
     )
     for (const s of cands.rows) {
       const orig = (await db.query<DecisionRow>("SELECT * FROM decisions WHERE id = $1", [s.decision_id])).rows[0]
@@ -644,7 +662,7 @@ export function createV2Service(ctx: V2Context): V2Service {
         if (!st) return null
         const by = { standing_id: st.id, use: st.uses_count, of: st.uses_total, expires_at: st.expires_at ? st.expires_at.toISOString() : null, decision_id: st.decision_id }
         const granted: Granted = { decision: "approved", authorization_details: p.details, comment: "" }
-        const row = await insert(q, client, p, { secret, approved: { granted, by } })
+        const row = await insert(q, who, p, { secret, approved: { granted, by } })
         // Server-signed receipt: the approver's original receipt (scope proven by the passkey or
         // watch) plus "use k of N" vouched by the server.
         const jti = randomToken(18)
@@ -653,6 +671,7 @@ export function createV2Service(ctx: V2Context): V2Service {
         const token = await signer.sign(
           {
             sub: claims.sub ?? "unknown",
+            owner: who.owner,
             aud: client,
             azp: row.origin.agent_id ?? null,
             jti,
@@ -678,8 +697,9 @@ export function createV2Service(ctx: V2Context): V2Service {
     return null
   }
 
-  async function open(client: string, raw: unknown, opts: { signal?: AbortSignal } = {}): Promise<V2Outcome> {
-    const limits = policy.client(client)
+  async function open(who: Requester, raw: unknown, opts: { signal?: AbortSignal } = {}): Promise<V2Outcome> {
+    const client = who.client
+    const limits = who.key ? policy.defaultClient : policy.client(client)
     if (!limits.canOpen) return invalid(`${client} may not open requests (instance policy)`, 403, "unauthorized_client")
     let p: V2Request
     try {
@@ -690,8 +710,8 @@ export function createV2Service(ctx: V2Context): V2Service {
       throw err
     }
     const counts = await db.query<{ open: string; hour: string }>(
-      `SELECT count(*) FILTER (WHERE state = ANY($2)) AS open, count(*) FILTER (WHERE created_at > now() - interval '1 hour') AS hour FROM decisions WHERE client = $1`,
-      [client, OPEN],
+      `SELECT count(*) FILTER (WHERE state = ANY($2)) AS open, count(*) FILTER (WHERE created_at > now() - interval '1 hour') AS hour FROM decisions WHERE client = $1 AND owner_subject = $3`,
+      [client, OPEN, who.owner],
     )
     const { open, hour } = counts.rows[0]!
     if (Number(open) >= limits.maxPending) return invalid(`${open} requests already open (max ${limits.maxPending})`, 429, "slow_down")
@@ -700,7 +720,7 @@ export function createV2Service(ctx: V2Context): V2Service {
 
     // A request that asks for a standing approval itself always goes to the approver.
     if ((p.kind === "action" || p.kind === "action_with_content") && !p.standing) {
-      const row = await useStanding(client, p, secret)
+      const row = await useStanding(who, p, secret)
       if (row) {
         if (secret) {
           push.kick() // delivers the callback
@@ -711,7 +731,7 @@ export function createV2Service(ctx: V2Context): V2Service {
     }
 
     const row = await db.tx(async (q) => {
-      const row = await insert(q, client, p, { secret })
+      const row = await insert(q, who, p, { secret })
       await emitter.decision(q, "decision.pending", row)
       return row
     })
@@ -720,15 +740,15 @@ export function createV2Service(ctx: V2Context): V2Service {
     return hold(row, p.wait, opts.signal)
   }
 
-  async function read(client: string, id: string, waitS: number, opts: { signal?: AbortSignal } = {}): Promise<V2Outcome> {
-    const row = await load(id, client)
+  async function read(who: Requester, id: string, waitS: number, opts: { signal?: AbortSignal } = {}): Promise<V2Outcome> {
+    const row = await load(id, who)
     if (!row) return invalid("unknown request", 404, "not_found")
     return hold(row, Math.min(Math.max(waitS, 0), WAIT_MAX_S), opts.signal)
   }
 
-  async function list(client: string, f: V2ListFilters): Promise<V2Outcome> {
-    const where = ["client = $1", "api_version = 2"]
-    const args: unknown[] = [client]
+  async function list(who: Requester, f: V2ListFilters): Promise<V2Outcome> {
+    const where = ["client = $1", "owner_subject = $2", "api_version = 2"]
+    const args: unknown[] = [who.client, who.owner]
     const add = (sql: string, v: unknown) => {
       args.push(v)
       where.push(sql.replace("?", `$${args.length}`))
@@ -754,20 +774,20 @@ export function createV2Service(ctx: V2Context): V2Service {
     return { status: 200, body: { requests: out } }
   }
 
-  async function cancel(client: string, id: string): Promise<V2Outcome> {
+  async function cancel(who: Requester, id: string): Promise<V2Outcome> {
     const row = await db.tx(async (q) => {
       const r = await q<DecisionRow>(
-        "UPDATE decisions SET state = 'cancelled', rev = nextval('rev_seq') WHERE id = $1 AND client = $2 AND api_version = 2 AND state = ANY($3) RETURNING *",
-        [id.toUpperCase(), client, OPEN],
+        "UPDATE decisions SET state = 'cancelled', rev = nextval('rev_seq') WHERE id = $1 AND client = $2 AND owner_subject = $4 AND api_version = 2 AND state = ANY($3) RETURNING *",
+        [id.toUpperCase(), who.client, OPEN, who.owner],
       )
       if (!r.rows[0]) return null
-      await logEvent(q, r.rows[0].id, "cancelled", { by: client })
+      await logEvent(q, r.rows[0].id, "cancelled", { by: who.client })
       await emitter.decision(q, "decision.cancelled", r.rows[0])
       await enqueueCallback(q, r.rows[0])
       return r.rows[0]
     })
     if (!row) {
-      const cur = await load(id, client)
+      const cur = await load(id, who)
       if (!cur) return invalid("unknown request", 404, "not_found")
       return { status: 409, body: { error: "not_open", error_description: `${cur.id} is ${v2State(cur.state)}`, state: v2State(cur.state) } }
     }
@@ -775,21 +795,23 @@ export function createV2Service(ctx: V2Context): V2Service {
     return { status: 200, body: await result(row) }
   }
 
-  async function report(client: string, id: string, body: Record<string, unknown>): Promise<V2Outcome> {
-    const row = await load(id, client)
+  async function report(who: Requester, id: string, body: Record<string, unknown>): Promise<V2Outcome> {
+    const row = await load(id, who)
     if (!row) return invalid("unknown request", 404, "not_found")
-    return ctx.applyResult(row.id, body, { client: row.client })
+    return ctx.applyResult(row.id, body, { client: row.client, owner: who.owner })
   }
 
   return { open, read, list, cancel, result: report }
 }
 
 // ─────────── approver side: standing approvals (device token; watch tokens excluded) ───────────
+// Only the device subject's own standing approvals.
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function mountStanding(app: Hono<any>, { db }: V2Context): void {
   app.get("/api/standing", async (c) => {
-    const r = await db.query<StandingRow>("SELECT * FROM standing_approvals ORDER BY created_at DESC LIMIT 200")
+    const me = c.get("device") as { subject: string }
+    const r = await db.query<StandingRow>("SELECT * FROM standing_approvals WHERE owner_subject = $1 ORDER BY created_at DESC LIMIT 200", [me.subject])
     const now = Date.now()
     return c.json({
       standing: r.rows.map((s) => ({
@@ -813,9 +835,9 @@ function mountStanding(app: Hono<any>, { db }: V2Context): void {
   })
 
   app.post("/api/standing/:id/revoke", async (c) => {
-    const dev = c.get("device") as { id: string }
+    const dev = c.get("device") as { id: string; subject: string }
     const r = await db.tx(async (q) => {
-      const u = await q<StandingRow>("UPDATE standing_approvals SET revoked_at = now() WHERE id = $1 AND revoked_at IS NULL RETURNING *", [c.req.param("id")])
+      const u = await q<StandingRow>("UPDATE standing_approvals SET revoked_at = now() WHERE id = $1 AND owner_subject = $2 AND revoked_at IS NULL RETURNING *", [c.req.param("id"), dev.subject])
       if (u.rows[0]) await logEvent(q, u.rows[0].decision_id, "standing_revoked", { standing_id: u.rows[0].id, device_id: dev.id })
       return u.rows[0] ?? null
     })
@@ -835,9 +857,9 @@ export async function onV2Decided(q: Db["query"], row: DecisionRow): Promise<voi
     const s = d.standing
     const id = `S-${randomToken(9)}`
     await q(
-      `INSERT INTO standing_approvals (id, client, hash, kind, tool, input, title, decision_id, uses_total, uses_left, expires_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$9, CASE WHEN $10::int IS NULL THEN NULL ELSE now() + make_interval(secs => $10::int) END)`,
-      [id, row.client, await standingHash(row.kind, d), row.kind, d.tool, JSON.stringify(d.input), row.binding_message, row.id, s.uses ?? null, s.duration_s ?? null],
+      `INSERT INTO standing_approvals (id, client, hash, kind, tool, input, title, decision_id, uses_total, uses_left, expires_at, owner_subject)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$9, CASE WHEN $10::int IS NULL THEN NULL ELSE now() + make_interval(secs => $10::int) END, $11)`,
+      [id, row.client, await standingHash(row.kind, d), row.kind, d.tool, JSON.stringify(d.input), row.binding_message, row.id, s.uses ?? null, s.duration_s ?? null, row.owner_subject ?? null],
     )
     await logEvent(q, row.id, "standing_created", { standing_id: id, uses: s.uses ?? null, duration_s: s.duration_s ?? null })
   }

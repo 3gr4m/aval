@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // MCP endpoint (docs/mcp.md): the v2 request API as MCP tools, over Streamable HTTP at /mcp.
 // Same credential and host rule as /v2/* (agent secret as `Authorization: Bearer`, internal hosts
-// only). Stateless: each HTTP request gets a fresh server bound to the authenticated requester, and
+// only unless AVAL_AGENT_ROUTES=public). Stateless: each HTTP request gets a fresh server bound to the authenticated requester, and
 // the tools call the same V2Service as the HTTP routes (no loopback).
 //
 // Long waits: a tool call holds up to MCP_WAIT_MAX_S (below the usual 60 s client timeout); if the
@@ -13,7 +13,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js"
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js"
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js"
 import * as z from "zod"
-import type { V2Outcome, V2Service } from "./v2.js"
+import type { Requester, V2Outcome, V2Service } from "./v2.js"
 
 /** Longest hold inside one tool call (MCP clients commonly time out a request at 60 s). */
 export const MCP_WAIT_MAX_S = 50
@@ -242,15 +242,15 @@ const clampWait = (w: number | undefined) => Math.min(Math.max(w ?? MCP_WAIT_MAX
 
 // ───────────────────────────── server ─────────────────────────────
 
-/** An MCP server whose tools act as `client` (the authenticated requester). */
-export function createMcpServer(service: V2Service, client: string, opts: { version: string; signal?: AbortSignal }): McpServer {
+/** An MCP server whose tools act as `who` (the authenticated requester and its owner). */
+export function createMcpServer(service: V2Service, who: Requester, opts: { version: string; signal?: AbortSignal }): McpServer {
   const server = new McpServer({ name: "aval", version: opts.version }, { instructions: MCP_INSTRUCTIONS })
   const signalOf = (s: AbortSignal) => (opts.signal ? AbortSignal.any([s, opts.signal]) : s)
 
   const open = async (raw: Record<string, unknown>, signal: AbortSignal) => {
     const origin = { ...((raw.origin as Record<string, string> | undefined) ?? {}) }
     origin.via ??= "mcp"
-    return toolResult(await service.open(client, { ...raw, origin, wait: clampWait(raw.wait as number | undefined) }, { signal: signalOf(signal) }))
+    return toolResult(await service.open(who, { ...raw, origin, wait: clampWait(raw.wait as number | undefined) }, { signal: signalOf(signal) }))
   }
 
   server.registerTool(
@@ -272,7 +272,7 @@ export function createMcpServer(service: V2Service, client: string, opts: { vers
       outputSchema: resultOutput,
       annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
     },
-    async ({ id, wait }, extra) => toolResult(await service.read(client, id, clampWait(wait), { signal: signalOf(extra.signal) })),
+    async ({ id, wait }, extra) => toolResult(await service.read(who, id, clampWait(wait), { signal: signalOf(extra.signal) })),
   )
   server.registerTool(
     "list_requests",
@@ -290,7 +290,7 @@ export function createMcpServer(service: V2Service, client: string, opts: { vers
       annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: false },
     },
     async (filters) => {
-      const out = await service.list(client, filters)
+      const out = await service.list(who, filters)
       if (out.status >= 400) return toolResult(out)
       const list = out.body.requests as Record<string, unknown>[]
       const lines = list.map((r) => `${String(r.id)} ${String(r.state)}${r.execution ? " (executed)" : ""}: ${String(r.title)}`)
@@ -301,7 +301,7 @@ export function createMcpServer(service: V2Service, client: string, opts: { vers
   server.registerTool(
     "cancel_request",
     { title: "Cancel request", description: CANCEL_REQUEST, inputSchema: z.strictObject(idInput), outputSchema: resultOutput, annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false } },
-    async ({ id }) => toolResult(await service.cancel(client, id)),
+    async ({ id }) => toolResult(await service.cancel(who, id)),
   )
   server.registerTool(
     "report_result",
@@ -317,7 +317,7 @@ export function createMcpServer(service: V2Service, client: string, opts: { vers
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     },
     async ({ id, ...body }) => {
-      const out = await service.result(client, id, body)
+      const out = await service.result(who, id, body)
       if (out.status >= 400) return toolResult(out)
       return { content: [{ type: "text", text: `recorded: ${id} ${body.status}.` }, { type: "text", text: JSON.stringify(out.body) }], structuredContent: out.body }
     },
@@ -336,7 +336,7 @@ export function mountMcp(app: Hono<any>, { service, agentAuth, version }: McpMou
   app.use("/mcp", agentAuth)
   app.post("/mcp", async (c) => {
     const signal = c.req.raw.signal
-    const server = createMcpServer(service, c.get("client") as string, { version, signal })
+    const server = createMcpServer(service, c.get("requester") as Requester, { version, signal })
     // Stateless (no session id): every POST carries everything it needs.
     const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined })
     await server.connect(transport)
