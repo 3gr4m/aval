@@ -16,7 +16,7 @@ import { createDeliverer, createEmitter } from "./webhooks.js"
 const cfg = loadConfig()
 const base = basePathOf(cfg.publicOrigin)
 const db = pgDb(cfg.databaseUrl)
-await migrate(db)
+await migrate(db, { defaultOwner: cfg.defaultOwner })
 const emitter = createEmitter(cfg.webhooks, cfg.publicOrigin)
 const signer = await receiptSigner(cfg.receiptKeyJwk, cfg.publicOrigin)
 const hooks = createDeliverer({ db, hooks: cfg.webhooks })
@@ -42,8 +42,14 @@ const app = createApp({
     maxBodyBytes: cfg.maxBodyBytes,
     cspConnectSrc: cfg.cspConnectSrc,
     pushShowTitle: cfg.pushShowTitle,
+    defaultOwner: cfg.defaultOwner,
+    openSignup: cfg.oidc.openSignup,
+    agentRoutes: cfg.agentRoutes,
+    agentRateLimit: cfg.agentRateLimit,
+    agentBaseUrl: cfg.agentBaseUrl,
     version: readVersion(),
   },
+  reservedClientNames: [...cfg.policy.clientNames, ...cfg.webhooks.flatMap((h) => h.origins ?? [])],
   signer,
   identity: oidcVerifier(cfg.oidc),
   policy: cfg.policy,
@@ -55,6 +61,7 @@ const app = createApp({
 // With a path in AVAL_PUBLIC_ORIGIN the whole app lives under it; anything else on the host is a 404.
 const root = base ? new Hono().route(base, app) : app
 
+console.log(`owners: env credentials → ${cfg.defaultOwner ?? "(none)"}; ${cfg.oidc.openSignup ? "open signup" : `allowed subjects: ${cfg.oidc.allowedSubjects.length}`}; agent routes ${cfg.agentRoutes}`)
 console.log(`webhooks: ${cfg.webhooks.map((h) => `${h.id} (${h.events.join(",")})`).join("; ") || "none"}`)
 if (cfg.policy.ignored.length) console.log(`AVAL_POLICY: API v1 keys ignored: ${cfg.policy.ignored.join(", ")}`)
 notifier.start()

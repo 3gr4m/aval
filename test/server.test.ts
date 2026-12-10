@@ -119,7 +119,7 @@ beforeAll(async () => {
     policy: Policy.fromEnv(SAMPLE_POLICY),
     emitter: createEmitter(hooks, ORIGIN),
     db,
-    cfg: { publicOrigin: ORIGIN, rpId: RP, internalHosts: [INT], clients: new Map([["agent-one", SECRET], ["devbox", "other"], ["gateway", "gateway-secret"]]), oidc: { issuer: "https://z", clientId: "c" }, vapidPublicKey: null, apns: true, appleAppIds: ["TEAM123.com.example.aval", "TEAM123.com.example.aval.watch"], version: "test" },
+    cfg: { publicOrigin: ORIGIN, rpId: RP, internalHosts: [INT], clients: new Map([["agent-one", SECRET], ["devbox", "other"], ["gateway", "gateway-secret"]]), oidc: { issuer: "https://z", clientId: "c" }, defaultOwner: "approver-sub", vapidPublicKey: null, apns: true, appleAppIds: ["TEAM123.com.example.aval", "TEAM123.com.example.aval.watch"], version: "test" },
     signer,
     identity: { verify: async (t) => { if (t !== "id-token-ok") throw new IdentityError("no"); return { subject: "approver-sub" } } },
     push: { kick: () => void kicks.push(Date.now()), sendToDevice: async () => 0, allowedEndpoint: () => true },
@@ -280,6 +280,8 @@ describe("v1 rows in the history", () => {
       await insertLegacy(db, [LEGACY_DETAILS.envelope], { state: "expired" }),
       await insertLegacy(db, [LEGACY_DETAILS.bash], { state: "approved", urgency: "normal" }),
     ]
+    // rows from before ownership: the boot migration gives them the default owner
+    await migrate(db, { defaultOwner: "approver-sub" })
     const views = await inbox()
     for (const id of ids) {
       const v = views.find((x) => x.id === id)
@@ -299,6 +301,7 @@ describe("v1 rows in the history", () => {
   it("an open v1 row can still be denied or approved as is (nothing to execute it anymore)", async () => {
     const a = await insertLegacy(db, [LEGACY_DETAILS.message])
     const b = await insertLegacy(db, [LEGACY_DETAILS.delete])
+    await migrate(db, { defaultOwner: "approver-sub" })
     expect((await device("POST", `/api/decisions/${a}/deny`, { comment: "obsolete" })).body.results[0]).toMatchObject({ status: "applied", state: "denied" })
     const view = (await inbox()).find((x) => x.id === b)!
     // editing a legacy detail is refused by the server (only aval_action fields are editable)

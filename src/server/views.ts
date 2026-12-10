@@ -39,6 +39,8 @@ export interface DecisionRow {
   notify?: "now" | "later" | null
   callback_url?: string | null
   callback_secret?: string | null
+  /** The person the request belongs to (OIDC subject); null only on rows from before ownership without a default owner. */
+  owner_subject?: string | null
 }
 
 export function toView(r: DecisionRow): DecisionView {

@@ -30,6 +30,7 @@ const baseCfg: AppConfig = {
   rpId: RP,
   internalHosts: [INT],
   clients: new Map([["agent-one", SECRET]]),
+  defaultOwner: "alice",
   oidc: { issuer: "https://login.example.test/realm", clientId: "c" },
   vapidPublicKey: null,
   version: "test",

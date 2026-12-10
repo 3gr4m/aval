@@ -35,8 +35,19 @@ export interface Config {
   apns: ApnsConfig | null
   /** App IDs (`TEAMID.bundle.id`) served in the apple-app-site-association (Universal Links + passkeys in the app). */
   appleAppIds: string[]
-  oidc: { issuer: string; clientId: string; allowedSubjects: string[]; maxAgeS: number }
+  oidc: { issuer: string; clientId: string; allowedSubjects: string[]; maxAgeS: number; openSignup: boolean }
   clients: Map<string, string>
+  /**
+   * Owner (OIDC subject) of the `AVAL_CLIENT_SECRET_<NAME>` credentials: AVAL_DEFAULT_OWNER, or the only
+   * subject of AVAL_ALLOWED_SUBJECTS. Null when neither applies (then env credentials are refused).
+   */
+  defaultOwner: string | null
+  /** `/v2/*` and `/mcp` on the public origin too (`public`) or only on the internal hosts (`internal`). */
+  agentRoutes: "public" | "internal"
+  /** Calls per minute per address and per credential to the agent routes on the public origin. */
+  agentRateLimit: number
+  /** Base URL agents use (shown with a new agent key in the PWA). */
+  agentBaseUrl: string | null
   policy: Policy
   webhooks: WebhookConfig[]
   notify: NotifyConfig
@@ -61,18 +72,33 @@ function positiveInt(name: string, fallback: number): number {
   return n
 }
 
+/** Default calls per minute per address and per credential on the public agent routes (AVAL_AGENT_RATE_LIMIT). */
+export const DEFAULT_AGENT_RATE_LIMIT = 120
+
+const list = (raw: string | undefined) => (raw ?? "").split(",").map((s) => s.trim()).filter(Boolean)
+
 export function loadConfig(): Config {
   const publicOrigin = env("AVAL_PUBLIC_ORIGIN").replace(/\/+$/, "")
   // May carry a path (the instance under a prefix), never a query or fragment.
   const parsed = new URL(publicOrigin)
   if (parsed.search || parsed.hash || parsed.username || parsed.password) throw new Error("AVAL_PUBLIC_ORIGIN: scheme, host, port and an optional path only")
   const vapidPriv = process.env.AVAL_VAPID_PRIVATE_KEY
+  const agentRoutes = process.env.AVAL_AGENT_ROUTES?.trim() || "internal"
+  if (agentRoutes !== "public" && agentRoutes !== "internal") throw new Error("AVAL_AGENT_ROUTES must be public or internal")
+  const internalHosts = list(process.env.AVAL_INTERNAL_HOSTS).map((h) => h.toLowerCase())
+  if (!internalHosts.length && agentRoutes === "internal") throw new Error("missing env AVAL_INTERNAL_HOSTS (or set AVAL_AGENT_ROUTES=public)")
+  const allowedSubjects = list(process.env.AVAL_ALLOWED_SUBJECTS)
+  const openSignup = process.env.AVAL_OPEN_SIGNUP === "true" || process.env.AVAL_OPEN_SIGNUP === "1"
+  if (!openSignup && !allowedSubjects.length) throw new Error("set AVAL_ALLOWED_SUBJECTS (who may approve) or AVAL_OPEN_SIGNUP=true (anyone from the issuer)")
+  const defaultOwner = process.env.AVAL_DEFAULT_OWNER?.trim() || (allowedSubjects.length === 1 ? allowedSubjects[0]! : null)
+  const clients = clientSecrets()
+  if (clients.size && !defaultOwner) throw new Error("AVAL_CLIENT_SECRET_* credentials need an owner: set AVAL_DEFAULT_OWNER (an OIDC subject)")
   return {
     port: Number(env("PORT", "8080")),
     databaseUrl: env("AVAL_DATABASE_URL"),
     publicOrigin,
     rpId: env("AVAL_RP_ID", new URL(publicOrigin).hostname),
-    internalHosts: env("AVAL_INTERNAL_HOSTS").split(",").map((h) => h.trim().toLowerCase()).filter(Boolean),
+    internalHosts,
     receiptKeyJwk: JSON.parse(env("AVAL_RECEIPT_KEY")),
     vapid: vapidPriv ? { publicKey: env("AVAL_VAPID_PUBLIC_KEY"), privateKey: vapidPriv, subject: env("AVAL_VAPID_SUBJECT", publicOrigin) } : null,
     apns: process.env.AVAL_APNS_KEY
@@ -82,10 +108,17 @@ export function loadConfig(): Config {
     oidc: {
       issuer: env("AVAL_OIDC_ISSUER").replace(/\/$/, ""),
       clientId: env("AVAL_OIDC_CLIENT_ID"),
-      allowedSubjects: env("AVAL_ALLOWED_SUBJECTS").split(",").map((s) => s.trim()).filter(Boolean),
+      allowedSubjects,
       maxAgeS: Number(env("AVAL_OIDC_MAX_AGE", "600")),
+      openSignup,
     },
-    clients: clientSecrets(),
+    clients,
+    defaultOwner,
+    agentRoutes,
+    agentRateLimit: positiveInt("AVAL_AGENT_RATE_LIMIT", DEFAULT_AGENT_RATE_LIMIT),
+    agentBaseUrl:
+      process.env.AVAL_AGENT_BASE_URL?.trim().replace(/\/+$/, "") ||
+      (agentRoutes === "public" ? publicOrigin : internalHosts[0] ? `https://${internalHosts[0]}${parsed.pathname.replace(/\/+$/, "")}` : null),
     policy: Policy.fromEnv(process.env.AVAL_POLICY),
     webhooks: parseWebhooks(process.env.AVAL_WEBHOOKS),
     notify: {

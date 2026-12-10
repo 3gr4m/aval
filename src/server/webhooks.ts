@@ -85,6 +85,7 @@ export function decisionData(r: DecisionRow, publicOrigin: string, includeAction
     state: r.state,
     binding_message: r.binding_message,
     origin: r.origin,
+    owner: r.owner_subject ?? null,
     refs: r.refs ?? [],
     created_at: r.created_at,
     expires_at: r.expires_at,

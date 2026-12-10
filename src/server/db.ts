@@ -234,11 +234,41 @@ CREATE TABLE IF NOT EXISTS standing_approvals (
   revoked_at timestamptz
 );
 CREATE INDEX IF NOT EXISTS standing_lookup ON standing_approvals (client, hash);
+-- Ownership: every request belongs to one person (an OIDC subject of the issuer). Devices and passkeys
+-- already carry their subject. Standing approvals follow the decision that created them. Rows from
+-- before ownership get the default owner in migrate() below.
+ALTER TABLE decisions ADD COLUMN IF NOT EXISTS owner_subject text;
+CREATE INDEX IF NOT EXISTS decisions_owner_rev ON decisions (owner_subject, rev);
+ALTER TABLE standing_approvals ADD COLUMN IF NOT EXISTS owner_subject text;
+CREATE INDEX IF NOT EXISTS standing_owner ON standing_approvals (owner_subject, client, hash);
+-- Agent credentials a person creates in the PWA (Bearer on /v2 and /mcp). Only the sha256 of the
+-- secret is kept. A name is unique among the live credentials of its owner.
+CREATE TABLE IF NOT EXISTS agent_credentials (
+  id text PRIMARY KEY,
+  owner_subject text NOT NULL,
+  name text NOT NULL,
+  secret_sha256 text UNIQUE NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  revoked_at timestamptz,
+  last_used_at timestamptz
+);
+CREATE INDEX IF NOT EXISTS agent_credentials_owner ON agent_credentials (owner_subject);
+CREATE UNIQUE INDEX IF NOT EXISTS agent_credentials_live_name ON agent_credentials (owner_subject, name) WHERE revoked_at IS NULL;
 `
 
-export async function migrate(db: Db): Promise<void> {
+/**
+ * `defaultOwner`: owner of the rows created before ownership existed (the owner of the env
+ * credentials, AVAL_DEFAULT_OWNER or the only allowed subject). Without one they stay unowned (no
+ * person sees them). Idempotent: only rows still without an owner are touched.
+ */
+export async function migrate(db: Db, opts: { defaultOwner?: string | null } = {}): Promise<void> {
   await db.tx(async (q) => {
     await q("SELECT pg_advisory_xact_lock(7413001)")
     for (const stmt of SCHEMA.split(";").map((s) => s.trim()).filter(Boolean)) await q(stmt)
+    if (opts.defaultOwner) await q("UPDATE decisions SET owner_subject = $1 WHERE owner_subject IS NULL", [opts.defaultOwner])
+    await q(
+      `UPDATE standing_approvals s SET owner_subject = d.owner_subject FROM decisions d
+        WHERE s.owner_subject IS NULL AND d.id = s.decision_id AND d.owner_subject IS NOT NULL`,
+    )
   })
 }

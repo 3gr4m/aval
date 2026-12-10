@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Aval routes. Two audiences, separated by host:
-//   /v2/*, /mcp  agents (API v2 over HTTP or MCP), only on the internal hosts
+//   /v2/*, /mcp  agents (API v2 over HTTP or MCP), on the internal hosts (and on the public one with
+//                AVAL_AGENT_ROUTES=public, rate limited)
 //   /rs/*        resource servers (they consume receipts), only on the internal hosts
 //   /api/*       the approver's device (PWA, app, watch), on the public host
+// Ownership: every request belongs to one person (an OIDC subject). A device sees and acts on its
+// subject's requests only; an agent credential belongs to one person (env credentials to the default
+// owner, PWA-created ones to whoever created them) and opens requests for that person.
 import { Hono, type Context, type MiddlewareHandler } from "hono"
 import { bodyLimit } from "hono/body-limit"
 import { createLocalJWKSet, jwtVerify } from "jose"
@@ -31,7 +35,7 @@ import { IdentityError, type IdentityVerifier } from "./identity.js"
 import type { Emitter } from "./webhooks.js"
 import { parseWatchKey, publicKeySha256, verifyWatchSig, WatchKeyError } from "./watch.js"
 import { enqueueCallback } from "./callbacks.js"
-import { mountV2, onV2Decided } from "./v2.js"
+import { mountV2, onV2Decided, type Requester } from "./v2.js"
 import { mountMcp } from "./mcp.js"
 import { clientAddress, DEFAULT_MAX_BODY_BYTES, DEFAULT_OPEN_RATE_LIMIT, purgeExpired, RateLimiter } from "./limits.js"
 
@@ -70,6 +74,19 @@ export interface AppConfig {
   maxHoldsPerClient?: number
   /** Push bodies carry the request title (AVAL_PUSH_SHOW_TITLE, default true). */
   pushShowTitle?: boolean
+  /**
+   * Owner (OIDC subject) of the `clients` credentials (AVAL_DEFAULT_OWNER). Absent: the only subject
+   * of `allowedSubjects`, if there is exactly one; otherwise those credentials are refused.
+   */
+  defaultOwner?: string | null
+  /** AVAL_OPEN_SIGNUP: any subject of the issuer may enroll and use devices (no allow-list check). */
+  openSignup?: boolean
+  /** AVAL_AGENT_ROUTES: `public` also serves /v2/* and /mcp on the public host (default `internal`). */
+  agentRoutes?: "public" | "internal"
+  /** Calls per minute per address and per credential on the public agent routes (AVAL_AGENT_RATE_LIMIT). */
+  agentRateLimit?: number
+  /** Base URL of the agent routes shown with a new agent key (AVAL_AGENT_BASE_URL). */
+  agentBaseUrl?: string | null
   version: string
 }
 
@@ -85,9 +102,11 @@ export interface Deps {
   pollMs?: number
   /** Built PWA (`dist/web`) to serve under the same prefix; absent = API only. */
   webDir?: string
+  /** Extra credential names people may not give their agent keys (AVAL_POLICY clients, webhook origins). */
+  reservedClientNames?: string[]
 }
 
-type Vars = { client: string; device: { id: string; subject: string; credential_id: string; kind: string; public_key: Buffer | null } }
+type Vars = { client: string; requester: Requester; device: { id: string; subject: string; credential_id: string; kind: string; public_key: Buffer | null } }
 
 /** Pending watch enrollments live this long (pairing code shown on the watch). */
 const WATCH_ENROLL_TTL_MIN = 10
@@ -99,6 +118,16 @@ const WATCH_ENROLL_PER_SOURCE = 3
 const WATCH_ROUTES = [/^\/api\/inbox$/, /^\/api\/batches$/, /^\/api\/decisions\/[^/]+(\/nudge|\/deny)?$/, /^\/api\/device\/forget$/]
 
 const OPEN = ["pending", "delivered"]
+
+/**
+ * ON CONFLICT guard for a push endpoint/APNs token already registered: it moves to the calling device
+ * ($4 = its subject) unless it is held by a live device of another person.
+ */
+const NOT_ANOTHER_PERSON = (table: string) => `NOT EXISTS (SELECT 1 FROM devices o WHERE o.id = ${table}.device_id AND o.revoked_at IS NULL AND o.subject <> $4)`
+
+/** Live agent credentials one person may hold. */
+const MAX_AGENT_KEYS = 20
+const AGENT_KEY_NAME = /^[a-z0-9][a-z0-9-]{0,39}$/
 
 function hostOf(c: Context): string {
   // Only the Host header (the reverse proxy preserves it). Not X-Forwarded-Host: a client coming through a CDN could forge it.
@@ -173,9 +202,14 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
       await next()
     })
   }
-  const allowed = cfg.allowedSubjects?.length ? new Set(cfg.allowedSubjects) : null
-  /** With an allow-list, only listed subjects keep using their devices and passkeys. */
+  const allowed = cfg.allowedSubjects?.length && !cfg.openSignup ? new Set(cfg.allowedSubjects) : null
+  /** With an allow-list (and no open signup), only listed subjects keep using their devices, passkeys and agent keys. */
   const subjectAllowed = (subject: string) => !allowed || allowed.has(subject)
+  /** Owner of the env credentials (`clients`). */
+  const defaultOwner = cfg.defaultOwner || (cfg.allowedSubjects?.length === 1 ? cfg.allowedSubjects[0]! : null)
+  // Names a PWA-created credential may not take: they mean something instance-wide (policy, webhooks
+  // and resource servers match credentials by name).
+  const reservedNames = new Set<string>([...cfg.clients.keys(), ...Object.keys(policy.resourceServers), ...(deps.reservedClientNames ?? [])])
 
   app.get("/health", async (c) => {
     try {
@@ -202,17 +236,51 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
 
   // ───────────────────────────── agents ─────────────────────────────
 
-  // Agent credential (/v2/* and /mcp): only on the internal hosts for now. The v1 routes (/agent/*,
-  // CIBA) are gone: nothing is mounted there, so they answer 404.
+  // Agent credential (/v2/* and /mcp): on the internal hosts, and on the public host too with
+  // AVAL_AGENT_ROUTES=public (then per-address and per-credential rate limits). The credential is an
+  // env one (`clients`, owned by the default owner) or one a person created in the PWA (`avk_…`,
+  // owned by that person). The v1 routes (/agent/*, CIBA) are gone: nothing is mounted there, so
+  // they answer 404.
+  const agentLimit = cfg.agentRateLimit ?? 120
+  const agentIpLimiter = new RateLimiter(agentLimit)
+  const agentKeyLimiter = new RateLimiter(agentLimit)
+  const slowDown = (c: Context, wait: number) => {
+    c.header("retry-after", String(wait))
+    return c.json({ error: "slow_down", error_description: "too many calls; wait a moment" }, 429)
+  }
   const agentAuth: MiddlewareHandler<{ Variables: Vars }> = async (c, next) => {
-    if (!cfg.internalHosts.includes(hostOf(c))) return c.json({ error: "not_found" }, 404)
+    const internal = cfg.internalHosts.includes(hostOf(c))
+    if (!internal && cfg.agentRoutes !== "public") return c.json({ error: "not_found" }, 404)
+    if (!internal) {
+      const wait = agentIpLimiter.hit(clientAddress(c, cfg.clientIpHeader))
+      if (wait) return slowDown(c, wait)
+    }
     const auth = c.req.header("authorization") ?? ""
     const secret = auth.startsWith("Bearer ") ? auth.slice(7).trim() : ""
-    let client: string | null = null
-    for (const [name, value] of cfg.clients) if (secret && safeEqual(secret, value)) client = name
-    if (!client) return apiError(c, "invalid_client", "invalid client credential", 401)
-    if (policy.resourceServers[client]) return apiError(c, "unauthorized_client", "a resource server may only use /rs/*", 403)
-    c.set("client", client)
+    let who: Requester | null = null
+    let envClient: string | null = null
+    for (const [name, value] of cfg.clients) if (secret && safeEqual(secret, value)) envClient = name
+    if (envClient) {
+      if (policy.resourceServers[envClient]) return apiError(c, "unauthorized_client", "a resource server may only use /rs/*", 403)
+      if (!defaultOwner) return apiError(c, "invalid_client", "this credential has no owner (the operator sets AVAL_DEFAULT_OWNER)", 401)
+      who = { client: envClient, owner: defaultOwner }
+    } else if (secret.startsWith("avk_")) {
+      const k = (
+        await db.query<{ id: string; owner_subject: string; name: string }>(
+          "UPDATE agent_credentials SET last_used_at = now() WHERE secret_sha256 = $1 AND revoked_at IS NULL RETURNING id, owner_subject, name",
+          [sha256hex(secret)],
+        )
+      ).rows[0]
+      if (k && !subjectAllowed(k.owner_subject)) return apiError(c, "subject_not_allowed", "the owner of this credential can no longer use this instance", 403)
+      if (k) who = { client: k.name, owner: k.owner_subject, key: k.id }
+    }
+    if (!who) return apiError(c, "invalid_client", "invalid client credential", 401)
+    if (!internal) {
+      const wait = agentKeyLimiter.hit(`${who.key ?? who.client}`)
+      if (wait) return slowDown(c, wait)
+    }
+    c.set("client", who.client)
+    c.set("requester", who)
     await next()
   }
 
@@ -228,6 +296,8 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
     for (const [name, value] of cfg.clients) if (secret && safeEqual(secret, value)) client = name
     if (!client) return c.json({ error: "invalid_client" }, 401)
     if (!policy.resourceServers[client]) return c.json({ error: "unauthorized_client", error_description: `${client} is not a resource server` }, 403)
+    // An env credential: it acts for the default owner (it only sees that person's receipts).
+    if (!defaultOwner) return c.json({ error: "invalid_client", error_description: "this credential has no owner (the operator sets AVAL_DEFAULT_OWNER)" }, 401)
     c.set("client", client)
     await next()
   })
@@ -253,7 +323,7 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
         [String(claims.jti ?? "")],
       )
       const row = r.rows[0]
-      if (!row || row.id !== claims.decision_id || row.client !== origin) return { status: 404 as const, body: { error: "no_grant" } }
+      if (!row || row.id !== claims.decision_id || row.client !== origin || row.owner_subject !== defaultOwner) return { status: 404 as const, body: { error: "no_grant" } }
       if (row.exp.getTime() <= Date.now()) return { status: 409 as const, body: { error: "expired", error_description: "receipt expired" } }
       if (row.uses >= row.max_uses) return { status: 409 as const, body: { error: "used", error_description: "receipt already used" } }
       // Each approved action is single use: the first not yet consumed detail equal to this action.
@@ -274,7 +344,7 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
 
   app.post("/rs/decisions/:id/result", (c) => {
     const rs = policy.resourceServers[c.get("client") as string]!
-    return recordResult(c, c.req.param("id"), { clients: rs.origins ?? null })
+    return recordResult(c, c.req.param("id"), { clients: rs.origins ?? null, owner: defaultOwner ?? "" })
   })
 
   async function expireIfDue(row: DecisionRow): Promise<DecisionRow> {
@@ -286,13 +356,13 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
   }
 
   /** Records the execution result (the agent that owns the request, or the resource server that executed it). */
-  async function recordResult(c: Context, id: string, where: { client?: string; clients?: string[] | null }) {
+  async function recordResult(c: Context, id: string, where: { client?: string; clients?: string[] | null; owner?: string }) {
     const out = await applyResult(id, await readBody(c), { ...where, ...(where.clients !== undefined ? { by: c.get("client") as string } : {}) })
     return c.json(out.body, out.status)
   }
 
   /** The same, without the HTTP context (API v2 over HTTP and MCP call this one). */
-  async function applyResult(id: string, body: Record<string, unknown>, where: { client?: string; clients?: string[] | null; by?: string }): Promise<{ status: 200 | 400 | 409; body: Record<string, unknown> }> {
+  async function applyResult(id: string, body: Record<string, unknown>, where: { client?: string; clients?: string[] | null; owner?: string; by?: string }): Promise<{ status: 200 | 400 | 409; body: Record<string, unknown> }> {
     const status = body.status === "ok" ? "ok" : body.status === "failed" ? "failed" : null
     if (!status) return { status: 400, body: { error: "invalid_request", error_description: "status: ok | failed" } }
     const exit = body.exit_code === undefined ? undefined : Number(body.exit_code)
@@ -309,6 +379,10 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
       } else if (where.clients) {
         params.push(where.clients)
         filter = `AND client = ANY($${params.length})`
+      }
+      if (where.owner !== undefined) {
+        params.push(where.owner)
+        filter += ` AND owner_subject = $${params.length}`
       }
       const r = await q<DecisionRow>(
         `UPDATE decisions SET result = $2, executed_at = now(), rev = nextval('rev_seq')
@@ -539,6 +613,16 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
     return r.rows.length === 1 ? r.rows[0]! : null // two live enrollments with one code: refuse, the watch starts again
   }
   const noEnrollment = (c: Context) => c.json({ error: "not_found", error_description: "code not found or expired; check the watch" }, 404)
+  // Pairing codes are 6 digits and anyone with an account may type one: a per-person rate limit keeps
+  // a person from sweeping the codes of watches being paired by someone else.
+  const codeLimiter = new RateLimiter(cfg.openRateLimit ?? DEFAULT_OPEN_RATE_LIMIT)
+  for (const path of ["/api/watch/enroll/lookup", "/api/watch/enroll/approve"]) {
+    app.use(path, async (c, next) => {
+      const wait = codeLimiter.hit(c.get("device").subject)
+      if (wait) return slowDown(c, wait)
+      await next()
+    })
+  }
 
   app.post("/api/watch/enroll/lookup", async (c) => {
     const body = await readBody(c)
@@ -640,7 +724,7 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
 
   // "Open on iPhone": push to the subject's passkey devices (APNs + Web Push) pointing at the decision.
   app.post("/api/decisions/:id/nudge", async (c) => {
-    const row = (await db.query<{ id: string; binding_message: string; state: string }>("SELECT id, binding_message, state FROM decisions WHERE id = $1", [c.req.param("id")])).rows[0]
+    const row = (await db.query<{ id: string; binding_message: string; state: string }>("SELECT id, binding_message, state FROM decisions WHERE id = $1 AND owner_subject = $2", [c.req.param("id"), c.get("device").subject])).rows[0]
     if (!row) return c.json({ error: "not_found" }, 404)
     if (!OPEN.includes(row.state)) return c.json({ error: "not_open", error_description: `${row.id} is already ${row.state}` }, 409)
     const devices = await db.query<{ id: string }>("SELECT id FROM devices WHERE subject = $1 AND kind <> 'watch' AND revoked_at IS NULL", [c.get("device").subject])
@@ -654,25 +738,26 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
     const since = Math.max(Number(c.req.query("since") ?? 0) || 0, 0)
     await db.tx((q) => expireDue(q, emitter))
     // Fetching the inbox counts as "the approver opened the app" (the push notice is no longer needed).
-    await db.query("UPDATE decisions SET state = 'delivered', delivered_at = now(), rev = nextval('rev_seq') WHERE state = 'pending'")
+    const subject = c.get("device").subject
+    await db.query("UPDATE decisions SET state = 'delivered', delivered_at = now(), rev = nextval('rev_seq') WHERE state = 'pending' AND owner_subject = $1", [subject])
     // `open=1` (the watch): only what is still waiting for a decision.
     const onlyOpen = c.req.query("open") === "1"
     const r = await db.query<DecisionRow>(
       `SELECT * FROM decisions
-        WHERE rev > $1 AND ${onlyOpen ? "state = ANY($2)" : "($1 > 0 OR state = ANY($2) OR coalesce(decided_at, created_at) > now() - interval '7 days')"}
+        WHERE owner_subject = $3 AND rev > $1 AND ${onlyOpen ? "state = ANY($2)" : "($1 > 0 OR state = ANY($2) OR coalesce(decided_at, created_at) > now() - interval '7 days')"}
         ORDER BY rev LIMIT 500`,
-      [since, OPEN],
+      [since, OPEN, subject],
     )
-    const creds = await db.query<{ id: string; transports: string[] | null }>("SELECT id, transports FROM credentials WHERE subject = $1", [c.get("device").subject])
+    const creds = await db.query<{ id: string; transports: string[] | null }>("SELECT id, transports FROM credentials WHERE subject = $1", [subject])
     const views = r.rows.map(toView)
     const cursor = views.length ? views[views.length - 1]!.rev : since
     return c.json({ decisions: views, cursor, server_time: new Date().toISOString(), credentials: creds.rows.map((x) => ({ id: x.id, transports: x.transports ?? [] })) })
   })
 
   app.get("/api/decisions/:id", async (c) => {
-    const r = await db.query<DecisionRow>("SELECT * FROM decisions WHERE id = $1", [c.req.param("id")])
+    const r = await db.query<DecisionRow>("SELECT * FROM decisions WHERE id = $1 AND owner_subject = $2", [c.req.param("id"), c.get("device").subject])
     if (!r.rows[0]) return c.json({ error: "not_found" }, 404)
-    const ev = await db.query("SELECT at, kind, data FROM events WHERE decision_id = $1 ORDER BY id", [c.req.param("id")])
+    const ev = await db.query("SELECT at, kind, data FROM events WHERE decision_id = $1 ORDER BY id", [r.rows[0].id])
     return c.json({ decision: toView(r.rows[0]), events: ev.rows })
   })
 
@@ -682,7 +767,7 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
   // (PWA, app or watch token). Same path as the batch: same state, events and webhooks.
   app.post("/api/decisions/:id/deny", async (c) => {
     const body = await readBody(c)
-    const row = (await db.query<DecisionRow>("SELECT * FROM decisions WHERE id = $1", [c.req.param("id")])).rows[0]
+    const row = (await db.query<DecisionRow>("SELECT * FROM decisions WHERE id = $1 AND owner_subject = $2", [c.req.param("id"), c.get("device").subject])).rows[0]
     if (!row) return c.json({ error: "not_found" }, 404)
     const g: Granted = { decision: "denied", authorization_details: [], comment: typeof body.comment === "string" ? body.comment.slice(0, 2000) : "" }
     const item: BatchItem = { id: row.id, request_hash: row.request_hash, decision: "denied", granted_hash: await grantedHash(g) }
@@ -708,7 +793,7 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
 
     const ids = items.map((i) => String(i.id))
     if (new Set(ids).size !== ids.length) return c.json({ error: "invalid_request", error_description: "repeated item" }, 400)
-    const rows = await db.query<DecisionRow>("SELECT * FROM decisions WHERE id = ANY($1)", [ids])
+    const rows = await db.query<DecisionRow>("SELECT * FROM decisions WHERE id = ANY($1) AND owner_subject = $2", [ids, dev.subject])
     const byId = new Map(rows.rows.map((r) => [r.id, r]))
     const batchItems: BatchItem[] = []
     const validated = new Map<string, Granted>()
@@ -797,8 +882,8 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
         const g = validated.get(item.id)!
         const r = await q<DecisionRow>(
           `UPDATE decisions SET state = $2, decision = $2, granted = $3, decided_at = now(), batch_id = $4, decided_via = $6, rev = nextval('rev_seq')
-            WHERE id = $1 AND state = ANY($5) AND expires_at > now() RETURNING *`,
-          [item.id, g.decision, JSON.stringify(g), batchId, OPEN, via],
+            WHERE id = $1 AND state = ANY($5) AND expires_at > now() AND owner_subject = $7 RETURNING *`,
+          [item.id, g.decision, JSON.stringify(g), batchId, OPEN, via, c.get("device").subject],
         )
         if (r.rows[0]) {
           applied.push(r.rows[0])
@@ -836,11 +921,14 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
     const keys = body.keys as { p256dh?: string; auth?: string } | undefined
     if (!/^https:\/\//.test(endpoint) || !keys?.p256dh || !keys?.auth) return c.json({ error: "invalid_request" }, 400)
     if (!push.allowedEndpoint(endpoint)) return c.json({ error: "invalid_request", error_description: "unknown push endpoint" }, 400)
-    await db.query(
+    const r = await db.query(
       `INSERT INTO push_subscriptions (endpoint, device_id, keys) VALUES ($1,$2,$3)
-       ON CONFLICT (endpoint) DO UPDATE SET device_id = EXCLUDED.device_id, keys = EXCLUDED.keys`,
-      [endpoint, c.get("device").id, JSON.stringify({ p256dh: keys.p256dh, auth: keys.auth })],
+       ON CONFLICT (endpoint) DO UPDATE SET device_id = EXCLUDED.device_id, keys = EXCLUDED.keys
+        WHERE ${NOT_ANOTHER_PERSON("push_subscriptions")}
+       RETURNING endpoint`,
+      [endpoint, c.get("device").id, JSON.stringify({ p256dh: keys.p256dh, auth: keys.auth }), c.get("device").subject],
     )
+    if (!r.rows[0]) return c.json({ error: "conflict", error_description: "this push endpoint belongs to another account's device" }, 409)
     return c.json({ ok: true })
   })
 
@@ -850,11 +938,14 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
     const token = String(body.token ?? "").toLowerCase()
     const env = body.env === "sandbox" ? "sandbox" : body.env === "production" ? "production" : null
     if (!/^[0-9a-f]{64,200}$/.test(token) || !env) return c.json({ error: "invalid_request" }, 400)
-    await db.query(
+    const r = await db.query(
       `INSERT INTO apns_tokens (token, device_id, env) VALUES ($1,$2,$3)
-       ON CONFLICT (token) DO UPDATE SET device_id = EXCLUDED.device_id, env = EXCLUDED.env`,
-      [token, c.get("device").id, env],
+       ON CONFLICT (token) DO UPDATE SET device_id = EXCLUDED.device_id, env = EXCLUDED.env
+        WHERE ${NOT_ANOTHER_PERSON("apns_tokens")}
+       RETURNING token`,
+      [token, c.get("device").id, env, c.get("device").subject],
     )
+    if (!r.rows[0]) return c.json({ error: "conflict", error_description: "this push token belongs to another account's device" }, 409)
     return c.json({ ok: true })
   })
 
@@ -869,6 +960,104 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
     await db.query("DELETE FROM apns_tokens WHERE device_id = $1", [c.get("device").id])
     await logEvent(db.query, null, "device_revoked", { device_id: c.get("device").id })
     return c.json({ ok: true })
+  })
+
+  // ───────────────────── agent keys (the person's own credentials) ─────────────────────
+  // A signed-in person creates credentials for their agents: Bearer on /v2 and /mcp, requests opened
+  // with one belong to that person. Only the sha256 of the secret is stored; the secret is shown once.
+
+  const agentBaseUrl = cfg.agentBaseUrl ?? (cfg.agentRoutes === "public" ? cfg.publicOrigin : cfg.internalHosts[0] ? `https://${cfg.internalHosts[0]}${base}` : null)
+  const agentUrls = () => ({ agent_base_url: agentBaseUrl, mcp_url: agentBaseUrl ? `${agentBaseUrl}/mcp` : null })
+
+  app.get("/api/agent-keys", async (c) => {
+    const r = await db.query<{ id: string; name: string; created_at: Date; last_used_at: Date | null }>(
+      "SELECT id, name, created_at, last_used_at FROM agent_credentials WHERE owner_subject = $1 AND revoked_at IS NULL ORDER BY created_at",
+      [c.get("device").subject],
+    )
+    return c.json({
+      keys: r.rows.map((k) => ({ id: k.id, name: k.name, created_at: k.created_at.toISOString(), last_used_at: k.last_used_at?.toISOString() ?? null })),
+      ...agentUrls(),
+    })
+  })
+
+  app.post("/api/agent-keys", async (c) => {
+    const body = await readBody(c)
+    const dev = c.get("device")
+    const name = String(body.name ?? "").trim().toLowerCase()
+    if (!AGENT_KEY_NAME.test(name)) return c.json({ error: "invalid_request", error_description: "name: 1 to 40 of a-z, 0-9 and -, starting with a letter or digit" }, 400)
+    if (reservedNames.has(name)) return c.json({ error: "invalid_request", error_description: `the name ${name} is reserved on this instance; pick another` }, 400)
+    const id = `ak_${randomToken(9)}`
+    const secret = `avk_${randomToken(32)}`
+    const created = await db.tx(async (q) => {
+      // Serializes the count per person (two creations at once cannot pass the limit together).
+      await q("SELECT pg_advisory_xact_lock(hashtext($1))", [`agent-keys:${dev.subject}`])
+      const n = await q<{ n: string | number; taken: boolean }>(
+        "SELECT count(*) AS n, bool_or(name = $2) AS taken FROM agent_credentials WHERE owner_subject = $1 AND revoked_at IS NULL",
+        [dev.subject, name],
+      )
+      if (n.rows[0]?.taken) return "taken" as const
+      if (Number(n.rows[0]?.n ?? 0) >= MAX_AGENT_KEYS) return "full" as const
+      const r = await q<{ created_at: Date }>(
+        "INSERT INTO agent_credentials (id, owner_subject, name, secret_sha256) VALUES ($1,$2,$3,$4) RETURNING created_at",
+        [id, dev.subject, name, sha256hex(secret)],
+      )
+      await logEvent(q, null, "agent_key_created", { key_id: id, name, device_id: dev.id })
+      return r.rows[0]!.created_at
+    })
+    if (created === "taken") return c.json({ error: "conflict", error_description: `you already have a key named ${name}` }, 409)
+    if (created === "full") return c.json({ error: "slow_down", error_description: `at most ${MAX_AGENT_KEYS} agent keys; revoke one first` }, 429)
+    return c.json({ id, name, secret, created_at: created.toISOString(), ...agentUrls() }, 201)
+  })
+
+  app.post("/api/agent-keys/:id/revoke", async (c) => {
+    const dev = c.get("device")
+    const r = await db.query("UPDATE agent_credentials SET revoked_at = now() WHERE id = $1 AND owner_subject = $2 AND revoked_at IS NULL RETURNING id", [c.req.param("id"), dev.subject])
+    if (!r.rows[0]) return c.json({ error: "not_found" }, 404)
+    await logEvent(db.query, null, "agent_key_revoked", { key_id: c.req.param("id"), device_id: dev.id })
+    return c.json({ ok: true })
+  })
+
+  // ───────────────────── account deletion ─────────────────────
+  // Deletes everything of the person on this instance: devices (and their push registrations),
+  // passkeys, agent keys, requests (with their receipts, events, standing approvals and pending
+  // deliveries). It takes a fresh assertion of a passkey of the person (a challenge from the options
+  // route). The identity provider account is not Aval's: the operator's integration deletes it.
+
+  app.post("/api/me/delete/options", async (c) => {
+    const dev = c.get("device")
+    const options = await generateAuthenticationOptions({ rpID: cfg.rpId, userVerification: "required", allowCredentials: [{ id: dev.credential_id }] })
+    const ticket = randomToken(18)
+    await purgeExpired(db.query)
+    await db.query("INSERT INTO enroll_tickets (id, subject, challenge, expires_at) VALUES ($1,$2,$3, now() + interval '5 minutes')", [ticket, `*delete*${dev.subject}`, options.challenge])
+    return c.json({ ticket, options })
+  })
+
+  app.post("/api/me/delete", async (c) => {
+    const body = await readBody(c)
+    const dev = c.get("device")
+    const t = await db.query<{ challenge: string }>("DELETE FROM enroll_tickets WHERE id = $1 AND subject = $2 AND expires_at > now() RETURNING challenge", [String(body.ticket ?? ""), `*delete*${dev.subject}`])
+    if (!t.rows[0]) return c.json({ error: "invalid_ticket", error_description: "confirmation expired; try again" }, 400)
+    const assertion = body.webauthn as AuthenticationResponseJSON | undefined
+    const cred = assertion?.id
+      ? (await db.query<{ id: string; public_key: Buffer; counter: string; transports: string[] | null }>("SELECT * FROM credentials WHERE id = $1 AND subject = $2", [assertion.id, dev.subject])).rows[0]
+      : undefined
+    if (!cred) return c.json({ error: "unknown_credential", error_description: "confirm with a passkey of this account" }, 401)
+    let v
+    try {
+      v = await verifyAuthenticationResponse({
+        response: assertion!,
+        expectedChallenge: t.rows[0].challenge,
+        expectedOrigin: webauthnOrigin,
+        expectedRPID: cfg.rpId,
+        credential: { id: cred.id, publicKey: new Uint8Array(cred.public_key), counter: Number(cred.counter), transports: cred.transports ?? undefined },
+        requireUserVerification: true,
+      })
+    } catch (err) {
+      return c.json({ error: "bad_signature", error_description: (err as Error).message }, 401)
+    }
+    if (!v.verified) return c.json({ error: "bad_signature" }, 401)
+    const deleted = await db.tx((q) => deletePerson(q, dev.subject))
+    return c.json({ ok: true, deleted })
   })
 
   const v2 = mountV2(app, {
@@ -893,4 +1082,28 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
 export function sameAction(d: Granted["authorization_details"][number], a: Record<string, unknown>): boolean {
   if (d.type !== "aval_action" || a.type !== "aval_action") return false
   return a.tool === d.tool && canonicalize((a.input ?? null) as never) === canonicalize(d.input)
+}
+
+/** Deletes every row of one person (account deletion). Returns how many of each were removed. */
+export async function deletePerson(q: Db["query"], subject: string): Promise<Record<string, number>> {
+  const decisions = (await q<{ id: string }>("SELECT id FROM decisions WHERE owner_subject = $1", [subject])).rows.map((r) => r.id)
+  const devices = (await q<{ id: string }>("SELECT id FROM devices WHERE subject = $1", [subject])).rows.map((r) => r.id)
+  await q("DELETE FROM grant_uses WHERE jti IN (SELECT jti FROM grants WHERE decision_id = ANY($1))", [decisions])
+  await q("DELETE FROM grants WHERE decision_id = ANY($1)", [decisions])
+  await q("DELETE FROM callback_deliveries WHERE decision_id = ANY($1)", [decisions])
+  await q("DELETE FROM webhook_deliveries WHERE decision_id = ANY($1) AND status = 'pending'", [decisions])
+  await q("DELETE FROM events WHERE decision_id = ANY($1) OR (decision_id IS NULL AND data->>'device_id' = ANY($2))", [decisions, devices])
+  await q("DELETE FROM standing_approvals WHERE owner_subject = $1", [subject])
+  const d = await q("DELETE FROM decisions WHERE owner_subject = $1", [subject])
+  await q("DELETE FROM push_subscriptions WHERE device_id = ANY($1)", [devices])
+  await q("DELETE FROM apns_tokens WHERE device_id = ANY($1)", [devices])
+  await q("DELETE FROM batches WHERE device_id = ANY($1)", [devices])
+  await q("DELETE FROM watch_enrollments WHERE device_id = ANY($1)", [devices])
+  const dv = await q("DELETE FROM devices WHERE subject = $1", [subject])
+  const cr = await q("DELETE FROM credentials WHERE subject = $1", [subject])
+  const ak = await q("DELETE FROM agent_credentials WHERE owner_subject = $1", [subject])
+  await q("DELETE FROM enroll_tickets WHERE subject = $1 OR subject = $2", [subject, `*delete*${subject}`])
+  const counts = { decisions: d.rowCount, devices: dv.rowCount, passkeys: cr.rowCount, agent_keys: ak.rowCount }
+  await logEvent(q, null, "account_deleted", { subject_sha256: sha256hex(subject), ...counts })
+  return counts
 }
