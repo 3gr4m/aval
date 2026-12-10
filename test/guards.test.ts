@@ -498,3 +498,61 @@ describe("smaller hardening", () => {
     expect(second.getTime()).toBe(first.getTime())
   })
 })
+
+describe("standing approvals and receipts follow the credential, not its name", () => {
+  const standingJob = (input: Record<string, unknown>) => job("Deploy", input, { standing: { uses: 5 } })
+
+  it("a revoked key's standing approvals end; a new key with the same name starts fresh", async () => {
+    const w = await world()
+    const bob = await enroll(w.app, "bob")
+    const k1 = await newKey(w, bob, "laptop")
+    const first = await call(w.app, "POST", "/v2/requests", { token: k1.secret, body: standingJob({ env: "prod" }) })
+    expect(first.status, JSON.stringify(first.body)).toBe(202)
+    await approve(w, bob, [first.body.id])
+    const st = (await w.as(bob)("GET", "/api/standing")).body.standing
+    expect(st).toHaveLength(1)
+    expect(st[0].credential_id).toBe(k1.id)
+    expect((await call(w.app, "POST", "/v2/requests", { token: k1.secret, body: job("Deploy", { env: "prod" }) })).body.state).toBe("approved")
+    expect((await w.as(bob)("POST", `/api/agent-keys/${k1.id}/revoke`, {})).status).toBe(200)
+    expect((await w.as(bob)("GET", "/api/standing")).body.standing[0].active).toBe(false)
+    const k2 = await newKey(w, bob, "laptop")
+    const again = await call(w.app, "POST", "/v2/requests", { token: k2.secret, body: job("Deploy", { env: "prod" }) })
+    expect(again.body.state).toBe("pending")
+  })
+
+  it("two people's keys with the same name get different receipt audiences", async () => {
+    const w = await world()
+    const bob = await enroll(w.app, "bob")
+    const carol = await enroll(w.app, "carol")
+    const out: string[] = []
+    for (const p of [bob, carol]) {
+      const k = await newKey(w, p, "laptop")
+      const r = await call(w.app, "POST", "/v2/requests", { token: k.secret, body: job() })
+      await approve(w, p, [r.body.id])
+      const done = await call(w.app, "GET", `/v2/requests/${r.body.id}`, { token: k.secret })
+      out.push(JSON.parse(Buffer.from(String(done.body.receipt).split(".")[1]!, "base64url").toString()).aud)
+    }
+    expect(out).toEqual(["bob/laptop", "carol/laptop"])
+    // env credentials keep their name as audience
+    const e = await call(w.app, "POST", "/v2/requests", { token: SECRET, body: job() })
+    const alice = await enroll(w.app, "alice")
+    await approve(w, alice, [e.body.id])
+    const done = await call(w.app, "GET", `/v2/requests/${e.body.id}`, { token: SECRET })
+    expect(JSON.parse(Buffer.from(String(done.body.receipt).split(".")[1]!, "base64url").toString()).aud).toBe("agent-one")
+  })
+})
+
+describe("upgrade: standing approvals from before credential ids", () => {
+  it("get the key live when they were granted, or the env credential of that name", async () => {
+    const w = await world()
+    await w.db.query("INSERT INTO agent_credentials (id, owner_subject, name, secret_sha256, created_at) VALUES ('ak_old', 'bob', 'laptop', 'h1', now() - interval '2 days')")
+    await w.db.query("INSERT INTO agent_credentials (id, owner_subject, name, secret_sha256, created_at, revoked_at) VALUES ('ak_gone', 'bob', 'desk', 'h2', now() - interval '3 days', now() - interval '1 day')")
+    await w.db.query("INSERT INTO agent_credentials (id, owner_subject, name, secret_sha256) VALUES ('ak_new', 'bob', 'desk', 'h3')")
+    for (const [id, client, owner] of [["S-1", "laptop", "bob"], ["S-2", "desk", "bob"], ["S-3", "agent-one", "alice"]]) {
+      await w.db.query("INSERT INTO standing_approvals (id, client, hash, kind, tool, input, title, decision_id, owner_subject, created_at) VALUES ($1,$2,'h','action','t','{}','t','D-0',$3, now() - interval '36 hours')", [id, client, owner])
+    }
+    await migrate(w.db)
+    const rows = (await w.db.query<{ id: string; credential_id: string }>("SELECT id, credential_id FROM standing_approvals ORDER BY id")).rows
+    expect(rows).toEqual([{ id: "S-1", credential_id: "ak_old" }, { id: "S-2", credential_id: "ak_gone" }, { id: "S-3", credential_id: "env:agent-one" }])
+  })
+})

@@ -6,7 +6,7 @@ import type { AuthenticationResponseJSON } from "@simplewebauthn/server"
 import type { ActionDetail } from "../core/types.js"
 import type { Db } from "./db.js"
 import { logEvent, randomToken } from "./util.js"
-import type { DecisionRow } from "./views.js"
+import { audienceOf, type DecisionRow } from "./views.js"
 
 /** A receipt is valid until 24 h after the decision (a callback retried for hours still carries a live one). */
 export const REDEEM_WINDOW_S = 24 * 3600
@@ -68,7 +68,8 @@ export function createReceipts(db: Db, signer: ReceiptSigner) {
         sub: watchDev?.subject ?? cred?.rows[0]?.subject ?? "unknown",
         // the person the request belongs to (equal to `sub`: only the owner's devices can sign it)
         owner: row.owner_subject ?? null,
-        aud: row.client,
+        // the requester: unique per person for agent keys (see audienceOf)
+        aud: audienceOf(row),
         azp: row.origin.agent_id ?? null,
         jti,
         decision_id: row.id,

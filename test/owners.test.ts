@@ -170,7 +170,7 @@ describe("ownership: requests", () => {
     expect((await approve(w, w.alice, [aliceReq])).status).toBe(200)
     const bobDone = await w.as(bobKey.secret)("GET", `/v2/requests/${bobReq}`)
     const aliceDone = await w.env("GET", `/v2/requests/${aliceReq}`)
-    expect(decodeJwt(bobDone.body.receipt)).toMatchObject({ sub: "bob", owner: "bob", aud: "laptop" })
+    expect(decodeJwt(bobDone.body.receipt)).toMatchObject({ sub: "bob", owner: "bob", aud: "bob/laptop" }) // agent keys: unique per person
     expect(decodeJwt(aliceDone.body.receipt)).toMatchObject({ sub: "alice", owner: "alice", aud: "agent-one" })
     const action = { type: "aval_action", tool: "deploy.run", input: { service: "web" } }
     // the env resource server acts for the default owner (alice)

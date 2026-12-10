@@ -30,7 +30,7 @@ import { createReceipts, type ReceiptSigner } from "./receipts.js"
 import { basePathOf, logEvent, originOf, randomToken, readBody, safeEqual, sha256hex, stripBase } from "./util.js"
 import { mountWeb } from "./web.js"
 import { randomInt } from "node:crypto"
-import { toView, type DecisionRow } from "./views.js"
+import { audienceOf, toView, type DecisionRow } from "./views.js"
 import { IdentityError, type IdentityVerifier } from "./identity.js"
 import type { Emitter } from "./webhooks.js"
 import { mountPages, pagesPresent } from "./pages.js"
@@ -366,8 +366,7 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
     } catch (err) {
       return c.json({ error: "invalid_receipt", error_description: (err as Error).message }, 401)
     }
-    const origin = String(claims.aud ?? "")
-    if (rs.origins && !rs.origins.includes(origin)) return c.json({ error: "forbidden_origin", error_description: `${rsName} does not serve requests from ${origin}` }, 403)
+    const aud = String(claims.aud ?? "")
     if (!rs.types.includes(String(action.type))) return c.json({ error: "forbidden_type", error_description: `${rsName} does not execute ${String(action.type)}` }, 403)
     const out = await db.tx(async (q) => {
       const r = await q<DecisionRow & { jti: string; exp: Date; uses: number; max_uses: number }>(
@@ -376,7 +375,8 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
         [String(claims.jti ?? "")],
       )
       const row = r.rows[0]
-      if (!row || row.id !== claims.decision_id || row.client !== origin || row.owner_subject !== defaultOwner) return { status: 404 as const, body: { error: "no_grant" } }
+      if (!row || row.id !== claims.decision_id || audienceOf(row) !== aud || row.owner_subject !== defaultOwner) return { status: 404 as const, body: { error: "no_grant" } }
+      if (rs.origins && !rs.origins.includes(row.client)) return { status: 403 as const, body: { error: "forbidden_origin", error_description: `${rsName} does not serve requests from ${row.client}` } }
       if (row.exp.getTime() <= Date.now()) return { status: 409 as const, body: { error: "expired", error_description: "receipt expired" } }
       if (row.uses >= row.max_uses) return { status: 409 as const, body: { error: "used", error_description: "receipt already used" } }
       // Each approved action is single use: the first not yet consumed detail equal to this action.
@@ -1132,9 +1132,16 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
 
   app.post("/api/agent-keys/:id/revoke", async (c) => {
     const dev = c.get("device")
-    const r = await db.query("UPDATE agent_credentials SET revoked_at = now() WHERE id = $1 AND owner_subject = $2 AND revoked_at IS NULL RETURNING id", [c.req.param("id"), dev.subject])
-    if (!r.rows[0]) return c.json({ error: "not_found" }, 404)
-    await logEvent(db.query, null, "agent_key_revoked", { key_id: c.req.param("id"), device_id: dev.id })
+    const id = c.req.param("id")
+    const r = await db.tx(async (q) => {
+      const k = await q("UPDATE agent_credentials SET revoked_at = now() WHERE id = $1 AND owner_subject = $2 AND revoked_at IS NULL RETURNING id", [id, dev.subject])
+      if (!k.rows[0]) return null
+      // its standing approvals end with it (a new key, even with the same name, starts fresh)
+      const st = await q("UPDATE standing_approvals SET revoked_at = now() WHERE credential_id = $1 AND owner_subject = $2 AND revoked_at IS NULL", [id, dev.subject])
+      await logEvent(q, null, "agent_key_revoked", { key_id: id, device_id: dev.id, standing_revoked: st.rowCount })
+      return k.rows[0]
+    })
+    if (!r) return c.json({ error: "not_found" }, 404)
     return c.json({ ok: true })
   })
 

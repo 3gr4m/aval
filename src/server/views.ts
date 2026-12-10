@@ -41,6 +41,16 @@ export interface DecisionRow {
   callback_secret?: string | null
   /** The person the request belongs to (OIDC subject); null only on rows from before ownership without a default owner. */
   owner_subject?: string | null
+  /** Credential that opened it: an agent key id (`ak_…`) or `env:<name>`; null on rows from before. */
+  credential_id?: string | null
+}
+
+/**
+ * Receipt `aud`: the credential name for env credentials; `<owner>/<name>` for agent keys a person
+ * created (names are only unique per person, so two people's `laptop` keys never share an audience).
+ */
+export function audienceOf(row: Pick<DecisionRow, "client" | "owner_subject" | "credential_id">): string {
+  return row.credential_id?.startsWith("ak_") ? `${row.owner_subject ?? ""}/${row.client}` : row.client
 }
 
 export function toView(r: DecisionRow): DecisionView {

@@ -21,7 +21,7 @@ import type { Policy } from "./policy.js"
 import type { PushSender } from "./push.js"
 import { receiptClaims, REDEEM_WINDOW_S, type Receipts, type ReceiptSigner } from "./receipts.js"
 import { logEvent, randomToken, readBody, sleep } from "./util.js"
-import { NEUTRAL_RISK, type DecisionRow } from "./views.js"
+import { audienceOf, NEUTRAL_RISK, type DecisionRow } from "./views.js"
 import type { Emitter } from "./webhooks.js"
 
 export const V2_KINDS: readonly V2Kind[] = ["action", "action_with_content", "decision", "batch"]
@@ -506,12 +506,16 @@ export interface V2Service {
   result(who: Requester, id: string, body: Record<string, unknown>): Promise<V2Outcome>
 }
 
+/** The credential id of a requester: its agent key id, or `env:<name>` for an env credential. */
+export const credentialOf = (who: Requester): string => who.key ?? `env:${who.client}`
+
 /** The requester of a stored row (its credential name and owner). */
 const requesterOf = (row: DecisionRow): Requester => ({ client: row.client, owner: row.owner_subject ?? "" })
 
 interface StandingRow {
   id: string
   client: string
+  credential_id: string | null
   hash: string
   kind: V2Kind
   tool: string
@@ -623,14 +627,14 @@ export function createV2Service(ctx: V2Context): V2Service {
     const r = await q<DecisionRow>(
       `INSERT INTO decisions (id, auth_req_id, client, origin, binding_message, context_md, authorization_details, urgency, group_id, group_title,
                               risk, nonce, request_hash, state, expires_at, refs, api_version, kind, notify, callback_url, callback_secret,
-                              decision, granted, decided_at, decided_via, decided_by, owner_subject)
+                              decision, granted, decided_at, decided_via, decided_by, owner_subject, credential_id)
        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14, now() + make_interval(secs => $15), $16, 2, $17, $18, $19, $20,
-               $21, $22, CASE WHEN $21::text IS NULL THEN NULL ELSE now() END, $23, $24, $25)
+               $21, $22, CASE WHEN $21::text IS NULL THEN NULL ELSE now() END, $23, $24, $25, $26)
        RETURNING *`,
       [id, randomToken(24), client, JSON.stringify(origin), p.title, p.context, JSON.stringify(p.details), p.notify === "later" ? "low" : "normal",
         p.group?.id ?? null, p.group?.title ?? null, JSON.stringify(NEUTRAL_RISK), nonce, hash, a ? a.granted.decision : "pending", p.expires_in,
         refs ? JSON.stringify(refs) : null, p.kind, p.notify, p.callback, extra.secret,
-        a ? a.granted.decision : null, a ? JSON.stringify(a.granted) : null, a ? "standing" : null, a ? JSON.stringify(a.by) : null, who.owner],
+        a ? a.granted.decision : null, a ? JSON.stringify(a.granted) : null, a ? "standing" : null, a ? JSON.stringify(a.by) : null, who.owner, credentialOf(who)],
     )
     await logEvent(q, id, "opened", { client, agent_id: origin.agent_id, api: 2, kind: p.kind, notify: p.notify })
     return r.rows[0]!
@@ -647,9 +651,9 @@ export function createV2Service(ctx: V2Context): V2Service {
     const d = p.details[0] as ActionDetail
     const hash = await standingHash(p.kind, d)
     const cands = await db.query<StandingRow>(
-      `SELECT * FROM standing_approvals WHERE client = $1 AND hash = $2 AND owner_subject = $3 AND revoked_at IS NULL
+      `SELECT * FROM standing_approvals WHERE client = $1 AND hash = $2 AND owner_subject = $3 AND credential_id = $4 AND revoked_at IS NULL
           AND (expires_at IS NULL OR expires_at > now()) AND (uses_left IS NULL OR uses_left > 0) ORDER BY created_at`,
-      [client, hash, who.owner],
+      [client, hash, who.owner, credentialOf(who)],
     )
     for (const s of cands.rows) {
       const orig = (await db.query<DecisionRow>("SELECT * FROM decisions WHERE id = $1", [s.decision_id])).rows[0]
@@ -676,7 +680,7 @@ export function createV2Service(ctx: V2Context): V2Service {
           {
             sub: claims.sub ?? "unknown",
             owner: who.owner,
-            aud: client,
+            aud: audienceOf(row),
             azp: row.origin.agent_id ?? null,
             jti,
             decision_id: row.id,
@@ -839,6 +843,7 @@ function mountStanding(app: Hono<any>, { db }: V2Context): void {
       standing: r.rows.map((s) => ({
         id: s.id,
         client: s.client,
+        credential_id: s.credential_id,
         kind: s.kind,
         title: s.title,
         tool: s.tool,
@@ -879,9 +884,10 @@ export async function onV2Decided(q: Db["query"], row: DecisionRow): Promise<voi
     const s = d.standing
     const id = `S-${randomToken(9)}`
     await q(
-      `INSERT INTO standing_approvals (id, client, hash, kind, tool, input, title, decision_id, uses_total, uses_left, expires_at, owner_subject)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$9, CASE WHEN $10::int IS NULL THEN NULL ELSE now() + make_interval(secs => $10::int) END, $11)`,
-      [id, row.client, await standingHash(row.kind, d), row.kind, d.tool, JSON.stringify(d.input), row.binding_message, row.id, s.uses ?? null, s.duration_s ?? null, row.owner_subject ?? null],
+      `INSERT INTO standing_approvals (id, client, hash, kind, tool, input, title, decision_id, uses_total, uses_left, expires_at, owner_subject, credential_id)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$9, CASE WHEN $10::int IS NULL THEN NULL ELSE now() + make_interval(secs => $10::int) END, $11, $12)`,
+      [id, row.client, await standingHash(row.kind, d), row.kind, d.tool, JSON.stringify(d.input), row.binding_message, row.id, s.uses ?? null, s.duration_s ?? null, row.owner_subject ?? null,
+        row.credential_id ?? `env:${row.client}`],
     )
     await logEvent(q, row.id, "standing_created", { standing_id: id, uses: s.uses ?? null, duration_s: s.duration_s ?? null })
   }
