@@ -31,7 +31,7 @@ const app = createApp({
     rpId: cfg.rpId,
     internalHosts: cfg.internalHosts,
     clients: cfg.clients,
-    oidc: { issuer: cfg.oidc.issuer, clientId: cfg.oidc.clientId },
+    oidc: { issuer: cfg.oidc.issuer, clientId: cfg.oidc.clientId, extraScopes: cfg.oidc.extraScopes },
     vapidPublicKey: cfg.vapid?.publicKey ?? null,
     apns: cfg.apns !== null,
     appleAppIds: cfg.appleAppIds,

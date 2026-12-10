@@ -18,7 +18,7 @@ interface Config {
   version: string
   rp_id: string
   origin: string
-  oidc: { issuer: string; client_id: string }
+  oidc: { issuer: string; client_id: string; extra_scopes?: string[] }
   vapid_public_key: string | null
   /** Operator pages (AVAL_PAGES_DIR): absolute URL, or null when absent. */
   pages?: { terms: string | null; privacy: string | null }
@@ -129,7 +129,7 @@ function Enroll({ config, error, onLogin }: { config: Config | null; error: stri
       {err && <p class="error">{err}</p>}
       <button class="primary" disabled={!config || busy} onClick={async () => {
         setBusy(true)
-        await startLogin(config!.oidc.issuer, config!.oidc.client_id)
+        await startLogin(config!.oidc.issuer, config!.oidc.client_id, config!.oidc.extra_scopes ?? [])
       }}>Sign in</button>
       <p class="small">Sign in with your account, as usual. Then you create a signing passkey on this device: it is only used to sign your approvals, with the device's biometrics.</p>
       <button disabled={busy} onClick={login}>Use a signing passkey you already created</button>

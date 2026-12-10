@@ -14,7 +14,8 @@ interface Pending {
   createdAt: number
 }
 
-export async function startLogin(issuer: string, clientId: string): Promise<never> {
+/** `extraScopes`: the instance's AVAL_OIDC_EXTRA_SCOPES, added to `openid profile`. */
+export async function startLogin(issuer: string, clientId: string, extraScopes: string[] = []): Promise<never> {
   const doc = await (await fetch(`${issuer}/.well-known/openid-configuration`, { signal: AbortSignal.timeout(10_000) })).json()
   const p: Pending = {
     state: b64url(crypto.getRandomValues(new Uint8Array(24))),
@@ -27,7 +28,7 @@ export async function startLogin(issuer: string, clientId: string): Promise<neve
     client_id: clientId,
     redirect_uri: `${location.origin}${href("/signin")}`,
     response_type: "code",
-    scope: "openid profile",
+    scope: ["openid", "profile", ...extraScopes].join(" "),
     state: p.state,
     nonce: p.nonce,
     code_challenge: b64url(await sha256(p.verifier)),

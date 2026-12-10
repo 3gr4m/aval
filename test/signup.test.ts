@@ -10,6 +10,7 @@ import { describe, expect, it } from "vitest"
 import { batchChallengeB64, buildGranted, grantedHash } from "../src/core/aval.js"
 import type { DecisionView } from "../src/core/types.js"
 import { createApp, type AppConfig, type Deps } from "../src/server/app.js"
+import { extraScopes } from "../src/server/config.js"
 import { migrate } from "../src/server/db.js"
 import { IdentityError } from "../src/server/identity.js"
 import { renderInline, renderMarkdown, safeHref } from "../src/server/pages.js"
@@ -318,5 +319,17 @@ describe("person webhook events", () => {
     expect(deleted).toMatchObject({ type: "person.deleted", data: { subject: "bob" } })
     expect(Object.keys(deleted.data).sort()).toEqual(["deleted_at", "subject"])
     expect(new Date(deleted.data.deleted_at).getTime()).toBeGreaterThan(Date.now() - 60_000)
+  })
+})
+
+describe("extra OIDC scopes", () => {
+  it("AVAL_OIDC_EXTRA_SCOPES is parsed, validated and served in /api/config", async () => {
+    expect(extraScopes(undefined)).toEqual([])
+    expect(extraScopes("  urn:zitadel:iam:org:id:123   email openid ")).toEqual(["urn:zitadel:iam:org:id:123", "email"])
+    expect(() => extraScopes('a"b')).toThrow(/invalid scope/)
+    expect(() => extraScopes("a\\b")).toThrow(/invalid scope/)
+    const w = await world({ oidc: { issuer: "https://z", clientId: "c", extraScopes: ["urn:zitadel:iam:org:id:123"] } })
+    expect((await call(w.app, "GET", "/api/config")).body.oidc).toEqual({ issuer: "https://z", client_id: "c", extra_scopes: ["urn:zitadel:iam:org:id:123"] })
+    expect((await call((await world()).app, "GET", "/api/config")).body.oidc.extra_scopes).toEqual([])
   })
 })

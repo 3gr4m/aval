@@ -35,7 +35,7 @@ export interface Config {
   apns: ApnsConfig | null
   /** App IDs (`TEAMID.bundle.id`) served in the apple-app-site-association (Universal Links + passkeys in the app). */
   appleAppIds: string[]
-  oidc: { issuer: string; clientId: string; allowedSubjects: string[]; maxAgeS: number; openSignup: boolean }
+  oidc: { issuer: string; clientId: string; allowedSubjects: string[]; maxAgeS: number; openSignup: boolean; extraScopes: string[] }
   clients: Map<string, string>
   /**
    * Owner (OIDC subject) of the `AVAL_CLIENT_SECRET_<NAME>` credentials: AVAL_DEFAULT_OWNER, or the only
@@ -96,6 +96,16 @@ export const DEFAULT_MAX_KEYS_PER_PERSON = 20
 /** Default calls per minute per address and per credential on the public agent routes (AVAL_AGENT_RATE_LIMIT). */
 export const DEFAULT_AGENT_RATE_LIMIT = 120
 
+/** OAuth scope token (RFC 6749 §3.3): printable ASCII except space, `"` and `\\`. */
+const SCOPE_TOKEN = /^[\x21\x23-\x5b\x5d-\x7e]+$/
+
+/** AVAL_OIDC_EXTRA_SCOPES: space-separated scopes the PWA adds to `openid profile` at sign-in. */
+export function extraScopes(raw: string | undefined): string[] {
+  const out = (raw ?? "").split(/\s+/).filter(Boolean)
+  for (const s of out) if (!SCOPE_TOKEN.test(s)) throw new Error(`AVAL_OIDC_EXTRA_SCOPES: invalid scope ${JSON.stringify(s)}`)
+  return [...new Set(out)].filter((s) => s !== "openid" && s !== "profile")
+}
+
 const list = (raw: string | undefined) => (raw ?? "").split(",").map((s) => s.trim()).filter(Boolean)
 
 export function loadConfig(): Config {
@@ -132,6 +142,7 @@ export function loadConfig(): Config {
       allowedSubjects,
       maxAgeS: Number(env("AVAL_OIDC_MAX_AGE", "600")),
       openSignup,
+      extraScopes: extraScopes(process.env.AVAL_OIDC_EXTRA_SCOPES),
     },
     clients,
     defaultOwner,

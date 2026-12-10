@@ -50,7 +50,8 @@ export interface AppConfig {
   rpId: string
   internalHosts: string[]
   clients: Map<string, string>
-  oidc: { issuer: string; clientId: string }
+  /** `extraScopes` (AVAL_OIDC_EXTRA_SCOPES): added by the PWA to `openid profile` at sign-in. */
+  oidc: { issuer: string; clientId: string; extraScopes?: string[] }
   vapidPublicKey: string | null
   /** Instance with native push (APNs) configured. */
   apns?: boolean
@@ -417,7 +418,7 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
       version: cfg.version,
       rp_id: cfg.rpId,
       origin: cfg.publicOrigin,
-      oidc: { issuer: cfg.oidc.issuer, client_id: cfg.oidc.clientId },
+      oidc: { issuer: cfg.oidc.issuer, client_id: cfg.oidc.clientId, extra_scopes: cfg.oidc.extraScopes ?? [] },
       vapid_public_key: cfg.vapidPublicKey,
       apns: cfg.apns ?? false,
       pages: pagesPresent(cfg.pagesDir, cfg.publicOrigin),
