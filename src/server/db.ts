@@ -179,6 +179,11 @@ CREATE TABLE IF NOT EXISTS apns_tokens (
   created_at timestamptz NOT NULL DEFAULT now(),
   last_ok_at timestamptz
 );
+-- Consecutive failed sends of a push registration (reset on success): removed after a few.
+ALTER TABLE push_subscriptions ADD COLUMN IF NOT EXISTS failures int NOT NULL DEFAULT 0;
+ALTER TABLE apns_tokens ADD COLUMN IF NOT EXISTS failures int NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS push_subscriptions_device ON push_subscriptions (device_id);
+CREATE INDEX IF NOT EXISTS apns_tokens_device ON apns_tokens (device_id);
 CREATE TABLE IF NOT EXISTS events (
   id bigserial PRIMARY KEY,
   at timestamptz NOT NULL DEFAULT now(),

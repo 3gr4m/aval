@@ -8,7 +8,7 @@ import type { ApnsEnv, ApnsSender } from "./apns.js"
 import { enqueueCallback } from "./callbacks.js"
 import type { Db } from "./db.js"
 import { purgeRetention } from "./retention.js"
-import { logEvent } from "./util.js"
+import { logEvent, mapLimit } from "./util.js"
 import type { DecisionRow } from "./views.js"
 import type { Emitter } from "./webhooks.js"
 
@@ -40,6 +40,15 @@ export interface NotifyConfig {
 }
 
 export const DEFAULT_NOTIFY: NotifyConfig = { tz: "UTC", digestHours: [9, 18] }
+
+/** Push registrations kept per device and per person (the newest; older ones are dropped on register). */
+export const MAX_PUSH_PER_DEVICE = 2
+export const MAX_PUSH_PER_PERSON = 10
+/** Consecutive failed sends (any error but "gone", which removes at once) before a registration is dropped. */
+export const MAX_PUSH_FAILURES = 5
+/** Sends in flight at once, per round and per person. */
+const PUSH_CONCURRENCY = 10
+const PUSH_TIMEOUT_MS = 5_000
 
 const PUSH_HOSTS = [".push.apple.com", "fcm.googleapis.com", ".push.services.mozilla.com", ".notify.windows.com"]
 const OPEN = ["pending", "delivered"]
@@ -118,7 +127,9 @@ export function createNotifier(opts: {
   /** AVAL_RETENTION_DAYS: the round also deletes what is done and older (at most once per `retentionEveryMs`). */
   retentionDays?: number
   retentionEveryMs?: number
-}): PushSender & { start(): void; stop(): void; tick(now?: Date): Promise<void> } {
+  /** Web Push sender (tests); default web-push's sendNotification. */
+  webPush?: (sub: { endpoint: string; keys: { p256dh: string; auth: string } }, payload: string, options: webpush.RequestOptions) => Promise<unknown>
+}): PushSender & { start(): void; stop(): void; tick(now?: Date): Promise<void>; round(): Promise<void> } {
   const { db, vapid, emitter } = opts
   const apns = opts.apns ?? null
   const cfg = opts.cfg ?? DEFAULT_NOTIFY
@@ -126,17 +137,28 @@ export function createNotifier(opts: {
   let timer: NodeJS.Timeout | null = null
   let kickTimer: NodeJS.Timeout | null = null
   let retentionAt = 0
+  let running = false
+  const webPush = opts.webPush ?? ((sub, payload, options) => webpush.sendNotification(sub, payload, options))
+
+  /** A failed send of a registration that is not "gone": counted, and dropped after MAX_PUSH_FAILURES in a row. */
+  async function failed(table: "push_subscriptions" | "apns_tokens", key: string, value: string): Promise<void> {
+    await db.query(`DELETE FROM ${table} WHERE ${key} = $1 AND failures + 1 >= $2`, [value, MAX_PUSH_FAILURES])
+    await db.query(`UPDATE ${table} SET failures = failures + 1 WHERE ${key} = $1`, [value])
+  }
 
   async function send(sub: { endpoint: string; keys: { p256dh: string; auth: string } }, payload: PushPayload, urgent: boolean): Promise<boolean> {
-    if (!vapid) return false
+    if (!vapid && !opts.webPush) return false
     try {
-      await webpush.sendNotification(sub, JSON.stringify(payload), { TTL: 86_400, urgency: urgent ? "high" : "normal", topic: "aval-inbox" })
-      await db.query("UPDATE push_subscriptions SET last_ok_at = now() WHERE endpoint = $1", [sub.endpoint])
+      await webPush(sub, JSON.stringify(payload), { TTL: 86_400, urgency: urgent ? "high" : "normal", topic: "aval-inbox", timeout: PUSH_TIMEOUT_MS })
+      await db.query("UPDATE push_subscriptions SET last_ok_at = now(), failures = 0 WHERE endpoint = $1", [sub.endpoint])
       return true
     } catch (err) {
       const code = (err as { statusCode?: number }).statusCode
       if (code === 404 || code === 410) await db.query("DELETE FROM push_subscriptions WHERE endpoint = $1", [sub.endpoint])
-      else console.error("push:", code ?? (err as Error).message)
+      else {
+        console.error("push:", code ?? (err as Error).message)
+        await failed("push_subscriptions", "endpoint", sub.endpoint)
+      }
       return false
     }
   }
@@ -149,22 +171,28 @@ export function createNotifier(opts: {
         WHERE d.revoked_at IS NULL AND ${where}`,
       [arg],
     )
-    let ok = 0
-    for (const s of subs.rows) if (await send(s, payload, urgent)) ok++
+    const sent = await mapLimit(subs.rows, PUSH_CONCURRENCY, (s) => send(s, payload, urgent), "push")
+    let ok = sent.filter(Boolean).length
     if (apns) {
       const tokens = await db.query<{ token: string; env: ApnsEnv }>(
         `SELECT t.token, t.env FROM apns_tokens t JOIN devices d ON d.id = t.device_id
           WHERE d.revoked_at IS NULL AND ${where}`,
         [arg],
       )
-      for (const t of tokens.rows) {
+      const done = await mapLimit(tokens.rows, PUSH_CONCURRENCY, async (t) => {
         const r = await apns.send(t.token, t.env, payload, urgent).catch((e) => ({ ok: false, gone: false, status: 0, reason: (e as Error).message }))
         if (r.ok) {
-          ok++
-          await db.query("UPDATE apns_tokens SET last_ok_at = now() WHERE token = $1", [t.token])
-        } else if (r.gone) await db.query("DELETE FROM apns_tokens WHERE token = $1", [t.token])
-        else console.error("apns:", r.status, r.reason ?? "")
-      }
+          await db.query("UPDATE apns_tokens SET last_ok_at = now(), failures = 0 WHERE token = $1", [t.token])
+          return true
+        }
+        if (r.gone) await db.query("DELETE FROM apns_tokens WHERE token = $1", [t.token])
+        else {
+          console.error("apns:", r.status, r.reason ?? "")
+          await failed("apns_tokens", "token", t.token)
+        }
+        return false
+      }, "apns")
+      ok += done.filter(Boolean).length
     }
     return ok
   }
@@ -195,10 +223,12 @@ export function createNotifier(opts: {
       }
       return { pushes }
     })
-    for (const p of plan?.pushes ?? []) {
+    // Each person's pushes in parallel (bounded): one person's slow or dead endpoints cannot hold up
+    // everyone else's notifications.
+    await mapLimit(plan?.pushes ?? [], PUSH_CONCURRENCY, async (p) => {
       const sent = await sendAll(p.payload, p.urgent, { subject: p.subject })
       for (const id of p.ids) await logEvent(db.query, id, "push", { sent })
-    }
+    }, "push round")
     await opts.deliverer.deliverDue()
     if (opts.retentionDays && now.getTime() - retentionAt >= (opts.retentionEveryMs ?? 3600_000)) {
       retentionAt = now.getTime()
@@ -207,7 +237,21 @@ export function createNotifier(opts: {
     }
   }
 
-  const safeTick = () => tick().catch((err) => console.error("notifier:", (err as Error).message))
+  /** Timer and kick rounds never overlap: a slow round makes the next one skip, not pile up. */
+  const safeTick = async () => {
+    if (running) return
+    running = true
+    const t0 = Date.now()
+    try {
+      await tick()
+    } catch (err) {
+      console.error("notifier:", (err as Error).message)
+    } finally {
+      running = false
+      const ms = Date.now() - t0
+      if (ms > 10_000) console.warn(`notifier: round took ${ms} ms`)
+    }
+  }
 
   return {
     kick() {
@@ -220,6 +264,7 @@ export function createNotifier(opts: {
     sendToDevice: (deviceId, payload) => sendAll(payload, false, { deviceId }),
     allowedEndpoint: allowedPushEndpoint,
     tick,
+    round: safeTick,
     start() {
       timer = setInterval(safeTick, opts.tickMs ?? 30_000)
     },

@@ -11,6 +11,8 @@ import { migrate } from "../src/server/db.js"
 import { IdentityError } from "../src/server/identity.js"
 import { addressBucket, RateLimiter } from "../src/server/limits.js"
 import { Policy } from "../src/server/policy.js"
+import { createNotifier, MAX_PUSH_FAILURES, type PushPayload } from "../src/server/push.js"
+import { createEmitter } from "../src/server/webhooks.js"
 import { receiptSigner } from "../src/server/receipts.js"
 import { memoryDb } from "./helpers/pglite.js"
 import { SoftAuthenticator } from "./helpers/softauthn.js"
@@ -251,5 +253,66 @@ describe("MCP: one message per request", () => {
     const single = await call(w.app, "POST", "/mcp", { token: key.secret, body: one(7), host: RP })
     expect(single.status).toBe(200)
     expect(await count(w, "SELECT count(*) AS n FROM decisions")).toBe(1)
+  })
+})
+
+describe("push: bounded registrations and rounds", () => {
+  const hex = (i: number) => i.toString(16).padStart(64, "0")
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
+
+  it("keeps the newest registrations per device and per person", async () => {
+    const w = await world()
+    const bob = await enroll(w.app, "bob")
+    for (let i = 0; i < 50; i++) expect((await w.as(bob)("POST", "/api/push/subscribe", { endpoint: `https://web.push.apple.com/x${i}`, keys: { p256dh: "a", auth: "b" } })).status).toBe(200)
+    for (let i = 0; i < 50; i++) expect((await w.as(bob)("POST", "/api/push/apns", { token: hex(i), env: "production" })).status).toBe(200)
+    const subs = (await w.db.query<{ endpoint: string }>("SELECT endpoint FROM push_subscriptions ORDER BY endpoint")).rows.map((r) => r.endpoint)
+    expect(subs).toEqual(["https://web.push.apple.com/x48", "https://web.push.apple.com/x49"])
+    expect(await count(w, "SELECT count(*) AS n FROM apns_tokens")).toBe(2)
+    const more = [bob]
+    for (let i = 0; i < 6; i++) more.push(await enroll(w.app, "bob"))
+    let k = 100
+    for (const d of more) for (let j = 0; j < 2; j++) await w.as(d)("POST", "/api/push/apns", { token: hex(k++), env: "production" })
+    expect(await count(w, "SELECT count(*) AS n FROM apns_tokens")).toBe(10)
+  })
+
+  it("drops a registration after repeated failures of any kind; a success resets the count", async () => {
+    const w = await world()
+    const bob = await enroll(w.app, "bob")
+    await w.as(bob)("POST", "/api/push/apns", { token: hex(1), env: "production" })
+    await w.as(bob)("POST", "/api/push/subscribe", { endpoint: "https://web.push.apple.com/a", keys: { p256dh: "a", auth: "b" } })
+    let fail = true
+    const n = createNotifier({
+      db: w.db, vapid: null, emitter: createEmitter([], ORIGIN), deliverer: { deliverDue: async () => 0 },
+      apns: { send: async () => (fail ? { ok: false, gone: false, status: 500, reason: "InternalServerError" } : { ok: true, gone: false, status: 200 }), close: () => {} },
+      webPush: async () => { if (fail) throw Object.assign(new Error("timeout"), { statusCode: undefined }) },
+    })
+    const p: PushPayload = { title: "t", body: "b", url: "/", tag: "x" }
+    for (let i = 0; i < MAX_PUSH_FAILURES - 1; i++) await n.sendToDevice(bob.deviceId, p)
+    fail = false
+    expect(await n.sendToDevice(bob.deviceId, p)).toBe(2)
+    expect(await count(w, "SELECT max(failures) AS n FROM apns_tokens")).toBe(0)
+    fail = true
+    for (let i = 0; i < MAX_PUSH_FAILURES; i++) await n.sendToDevice(bob.deviceId, p)
+    expect(await count(w, "SELECT count(*) AS n FROM apns_tokens")).toBe(0)
+    expect(await count(w, "SELECT count(*) AS n FROM push_subscriptions")).toBe(0)
+  })
+
+  it("people's pushes go out in parallel and rounds never overlap", async () => {
+    const w = await world()
+    for (let i = 0; i < 10; i++) {
+      const p = await enroll(w.app, `p${i}`)
+      await w.as(p)("POST", "/api/push/apns", { token: hex(i + 1), env: "production" })
+      const key = await newKey(w, p, "k")
+      expect((await call(w.app, "POST", "/v2/requests", { token: key.secret, body: job() })).status).toBe(202)
+    }
+    let sends = 0
+    const n = createNotifier({
+      db: w.db, vapid: null, emitter: createEmitter([], ORIGIN), deliverer: { deliverDue: async () => 0 },
+      apns: { send: async () => { sends++; await sleep(150); return { ok: true, gone: false, status: 200 } }, close: () => {} },
+    })
+    const t0 = Date.now()
+    await Promise.all([n.round(), n.round(), n.round()])
+    expect(sends).toBe(10) // one round ran; the overlapping ones were skipped
+    expect(Date.now() - t0).toBeLessThan(1000) // serial would take 1.5 s
   })
 })

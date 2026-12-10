@@ -25,7 +25,7 @@ import { batchChallenge, batchChallengeB64, GrantError, grantedHash, keyFingerpr
 import type { BatchItem, Granted } from "../core/types.js"
 import type { Db } from "./db.js"
 import { Policy } from "./policy.js"
-import { expireDue, type PushSender } from "./push.js"
+import { expireDue, MAX_PUSH_PER_DEVICE, MAX_PUSH_PER_PERSON, type PushSender } from "./push.js"
 import { createReceipts, type ReceiptSigner } from "./receipts.js"
 import { basePathOf, logEvent, originOf, randomToken, readBody, safeEqual, sha256hex, stripBase } from "./util.js"
 import { mountWeb } from "./web.js"
@@ -141,6 +141,19 @@ const OPEN = ["pending", "delivered"]
  * ($4 = its subject) unless it is held by a live device of another person.
  */
 const NOT_ANOTHER_PERSON = (table: string) => `NOT EXISTS (SELECT 1 FROM devices o WHERE o.id = ${table}.device_id AND o.revoked_at IS NULL AND o.subject <> $4)`
+
+/**
+ * After registering a push endpoint or APNs token: keeps the newest MAX_PUSH_PER_DEVICE of the device
+ * and MAX_PUSH_PER_PERSON across the person's devices (of that kind); older ones are dropped.
+ */
+async function keepNewestPush(q: Db["query"], table: "push_subscriptions" | "apns_tokens", key: "endpoint" | "token", dev: { id: string; subject: string }): Promise<void> {
+  await q(`DELETE FROM ${table} WHERE ${key} IN (SELECT ${key} FROM ${table} WHERE device_id = $1 ORDER BY created_at DESC, ${key} OFFSET $2)`, [dev.id, MAX_PUSH_PER_DEVICE])
+  await q(
+    `DELETE FROM ${table} WHERE ${key} IN (
+       SELECT t.${key} FROM ${table} t JOIN devices d ON d.id = t.device_id WHERE d.subject = $1 ORDER BY t.created_at DESC, t.${key} OFFSET $2)`,
+    [dev.subject, MAX_PUSH_PER_PERSON],
+  )
+}
 
 /** Live agent credentials one person may hold, unless AVAL_MAX_KEYS_PER_PERSON says otherwise. */
 const MAX_AGENT_KEYS = 20
@@ -1002,14 +1015,20 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
     const keys = body.keys as { p256dh?: string; auth?: string } | undefined
     if (!/^https:\/\//.test(endpoint) || !keys?.p256dh || !keys?.auth) return c.json({ error: "invalid_request" }, 400)
     if (!push.allowedEndpoint(endpoint)) return c.json({ error: "invalid_request", error_description: "unknown push endpoint" }, 400)
-    const r = await db.query(
-      `INSERT INTO push_subscriptions (endpoint, device_id, keys) VALUES ($1,$2,$3)
-       ON CONFLICT (endpoint) DO UPDATE SET device_id = EXCLUDED.device_id, keys = EXCLUDED.keys
-        WHERE ${NOT_ANOTHER_PERSON("push_subscriptions")}
-       RETURNING endpoint`,
-      [endpoint, c.get("device").id, JSON.stringify({ p256dh: keys.p256dh, auth: keys.auth }), c.get("device").subject],
-    )
-    if (!r.rows[0]) return c.json({ error: "conflict", error_description: "this push endpoint belongs to another account's device" }, 409)
+    const dev = c.get("device")
+    const ok = await db.tx(async (q) => {
+      const r = await q(
+        `INSERT INTO push_subscriptions (endpoint, device_id, keys) VALUES ($1,$2,$3)
+         ON CONFLICT (endpoint) DO UPDATE SET device_id = EXCLUDED.device_id, keys = EXCLUDED.keys, created_at = now(), failures = 0
+          WHERE ${NOT_ANOTHER_PERSON("push_subscriptions")}
+         RETURNING endpoint`,
+        [endpoint, dev.id, JSON.stringify({ p256dh: keys.p256dh, auth: keys.auth }), dev.subject],
+      )
+      if (!r.rows[0]) return false
+      await keepNewestPush(q, "push_subscriptions", "endpoint", dev)
+      return true
+    })
+    if (!ok) return c.json({ error: "conflict", error_description: "this push endpoint belongs to another account's device" }, 409)
     return c.json({ ok: true })
   })
 
@@ -1019,14 +1038,20 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
     const token = String(body.token ?? "").toLowerCase()
     const env = body.env === "sandbox" ? "sandbox" : body.env === "production" ? "production" : null
     if (!/^[0-9a-f]{64,200}$/.test(token) || !env) return c.json({ error: "invalid_request" }, 400)
-    const r = await db.query(
-      `INSERT INTO apns_tokens (token, device_id, env) VALUES ($1,$2,$3)
-       ON CONFLICT (token) DO UPDATE SET device_id = EXCLUDED.device_id, env = EXCLUDED.env
-        WHERE ${NOT_ANOTHER_PERSON("apns_tokens")}
-       RETURNING token`,
-      [token, c.get("device").id, env, c.get("device").subject],
-    )
-    if (!r.rows[0]) return c.json({ error: "conflict", error_description: "this push token belongs to another account's device" }, 409)
+    const dev = c.get("device")
+    const ok = await db.tx(async (q) => {
+      const r = await q(
+        `INSERT INTO apns_tokens (token, device_id, env) VALUES ($1,$2,$3)
+         ON CONFLICT (token) DO UPDATE SET device_id = EXCLUDED.device_id, env = EXCLUDED.env, created_at = now(), failures = 0
+          WHERE ${NOT_ANOTHER_PERSON("apns_tokens")}
+         RETURNING token`,
+        [token, dev.id, env, dev.subject],
+      )
+      if (!r.rows[0]) return false
+      await keepNewestPush(q, "apns_tokens", "token", dev)
+      return true
+    })
+    if (!ok) return c.json({ error: "conflict", error_description: "this push token belongs to another account's device" }, 409)
     return c.json({ ok: true })
   })
 

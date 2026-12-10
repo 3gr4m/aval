@@ -60,6 +60,11 @@ only, no framing: `frame-ancestors 'none'`), `X-Content-Type-Options: nosniff`,
 Each requester credential holds at most 20 long-poll calls (`wait`) at once; beyond that the call
 answers at once (`202` pending with `retry_after: 5`).
 
+Push registrations: a device keeps its 2 newest Web Push subscriptions and 2 newest APNs tokens, a
+person 10 of each across devices; registering another drops the oldest. A registration the push
+service reports gone is dropped at once, and one that fails 5 times in a row for any other reason
+too. Each notification round sends to people in parallel (bounded), and rounds never overlap.
+
 `AVAL_ESCALATE_AFTER_S` (v1) is no longer read.
 
 ## People and ownership
