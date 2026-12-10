@@ -12,7 +12,8 @@ import { IdentityError } from "../src/server/identity.js"
 import { addressBucket, RateLimiter } from "../src/server/limits.js"
 import { Policy } from "../src/server/policy.js"
 import { createNotifier, MAX_PUSH_FAILURES, type PushPayload } from "../src/server/push.js"
-import { createEmitter } from "../src/server/webhooks.js"
+import { purgeRetention } from "../src/server/retention.js"
+import { createEmitter, parseWebhooks } from "../src/server/webhooks.js"
 import { CALLBACK_NO_ANSWER_ATTEMPTS, createCallbackDeliverer } from "../src/server/callbacks.js"
 import { createReceipts, receiptSigner } from "../src/server/receipts.js"
 import { memoryDb } from "./helpers/pglite.js"
@@ -371,5 +372,68 @@ describe("callbacks: bounded, fair delivery", () => {
       { url: "https://busy.test/cb", status: "pending", attempts: CALLBACK_NO_ANSWER_ATTEMPTS },
       { url: "https://silent.test/cb", status: "dead", attempts: CALLBACK_NO_ANSWER_ATTEMPTS },
     ])
+  })
+})
+
+describe("account deletion leaves nothing of the person behind", () => {
+  it("webhook deliveries of any status (requests, batches, person events) and events naming the person go", async () => {
+    const hooks = parseWebhooks(JSON.stringify([
+      { id: "all", url: "https://hook.test/all", secret: "s", include_action: true },
+      { id: "people", url: "https://hook.test/people", secret: "s", events: ["person.created", "person.deleted"] },
+    ]))
+    const w = await world({}, { emitter: createEmitter(hooks, ORIGIN) })
+    const bob = await enroll(w.app, "bob")
+    const carol = await enroll(w.app, "carol")
+    const bk = await newKey(w, bob, "k")
+    const ck = await newKey(w, carol, "k")
+    const r = await call(w.app, "POST", "/v2/requests", { token: bk.secret, body: job("Bob private title", { secret: "s3cr3t" }) })
+    await approve(w, bob, [r.body.id])
+    const c = await call(w.app, "POST", "/v2/requests", { token: ck.secret, body: job("Carol title") })
+    await approve(w, carol, [c.body.id])
+    // a row written before deliveries carried their owner
+    await w.db.query("INSERT INTO webhook_deliveries (id, hook_id, event_type, body, status) VALUES ('legacy', 'all', 'batch.decided', $1, 'delivered')", [JSON.stringify({ type: "batch.decided", data: { items: [{ owner: "bob", binding_message: "old" }] } })])
+    await w.db.query("UPDATE webhook_deliveries SET status = 'delivered'")
+    await w.db.query("UPDATE webhook_deliveries SET status = 'dead' WHERE event_type = 'batch.decided' AND id <> 'legacy'")
+    // carol presents bob's passkey id at enrollment: a conflict event naming the passkey
+    const forged = new SoftAuthenticator(RP, ORIGIN)
+    Object.defineProperty(forged, "credentialId", { value: bob.authn.credentialId })
+    const o = await enrollOptions(w.app, "carol")
+    expect((await enrollVerify(w.app, o.body.ticket, o.body.options.challenge, forged)).status).toBe(409)
+    expect(JSON.stringify((await w.db.query("SELECT data FROM events WHERE kind = 'credential_conflict'")).rows)).not.toContain('"carol"')
+
+    const d = await w.as(bob)("POST", "/api/me/delete/options", {})
+    expect((await w.as(bob)("POST", "/api/me/delete", { ticket: d.body.ticket, webauthn: bob.authn.get(d.body.options.challenge) })).status).toBe(200)
+    const left = (await w.db.query<{ event_type: string; body: string }>("SELECT event_type, body FROM webhook_deliveries")).rows
+    const aboutBob = left.filter((x) => x.body.includes('"bob"') || x.body.includes("Bob private"))
+    expect(aboutBob.map((x) => x.event_type)).toEqual(["person.deleted"])
+    expect(left.some((x) => x.body.includes("Carol title"))).toBe(true) // others untouched
+    expect(left.some((x) => x.body.includes('"carol"'))).toBe(true)
+    const events = JSON.stringify((await w.db.query("SELECT data FROM events")).rows)
+    expect(events).not.toContain(bob.deviceId)
+    expect(events).not.toContain(bob.authn.id)
+    expect(events).not.toContain('"bob"')
+  })
+
+  it("a long poll in flight when the account is deleted ends with 404, not an error", async () => {
+    const w = await world()
+    const bob = await enroll(w.app, "bob")
+    const key = await newKey(w, bob, "k")
+    const r = await call(w.app, "POST", "/v2/requests", { token: key.secret, body: job() })
+    const poll = call(w.app, "GET", `/v2/requests/${r.body.id}?wait=2`, { token: key.secret })
+    await new Promise((res) => setTimeout(res, 100))
+    const d = await w.as(bob)("POST", "/api/me/delete/options", {})
+    await w.as(bob)("POST", "/api/me/delete", { ticket: d.body.ticket, webauthn: bob.authn.get(d.body.options.challenge) })
+    const out = await poll
+    expect(out.status).toBe(404)
+    expect(out.body.error).toBe("not_found")
+  })
+
+  it("retention also purges old instance events not tied to a request", async () => {
+    const w = await world()
+    await enroll(w.app, "bob")
+    expect(await count(w, "SELECT count(*) AS n FROM events WHERE decision_id IS NULL")).toBeGreaterThan(0)
+    const n = await purgeRetention(w.db, 30, { now: new Date(Date.now() + 31 * 86_400_000) })
+    expect(n!.events).toBeGreaterThan(0)
+    expect(await count(w, "SELECT count(*) AS n FROM events WHERE decision_id IS NULL")).toBe(0)
   })
 })

@@ -182,6 +182,10 @@ CREATE TABLE IF NOT EXISTS apns_tokens (
 -- Consecutive failed sends of a push registration (reset on success): removed after a few.
 ALTER TABLE push_subscriptions ADD COLUMN IF NOT EXISTS failures int NOT NULL DEFAULT 0;
 ALTER TABLE apns_tokens ADD COLUMN IF NOT EXISTS failures int NOT NULL DEFAULT 0;
+-- Registration order (newest wins when a device or person is over the cap).
+CREATE SEQUENCE IF NOT EXISTS push_seq;
+ALTER TABLE push_subscriptions ADD COLUMN IF NOT EXISTS seq bigint NOT NULL DEFAULT nextval('push_seq');
+ALTER TABLE apns_tokens ADD COLUMN IF NOT EXISTS seq bigint NOT NULL DEFAULT nextval('push_seq');
 CREATE INDEX IF NOT EXISTS push_subscriptions_device ON push_subscriptions (device_id);
 CREATE INDEX IF NOT EXISTS apns_tokens_device ON apns_tokens (device_id);
 CREATE TABLE IF NOT EXISTS events (
@@ -206,6 +210,10 @@ CREATE TABLE IF NOT EXISTS webhook_deliveries (
   delivered_at timestamptz
 );
 CREATE INDEX IF NOT EXISTS webhook_due ON webhook_deliveries (status, next_at);
+-- The person a delivery is about (request owner, or the subject of a person event): account
+-- deletion removes their deliveries whatever the status.
+ALTER TABLE webhook_deliveries ADD COLUMN IF NOT EXISTS owner_subject text;
+CREATE INDEX IF NOT EXISTS webhook_owner ON webhook_deliveries (owner_subject);
 -- API v2 callbacks: one delivery per request reaching a final state. The body is built on the
 -- first attempt (it carries the receipt) and kept, so retries send the same bytes.
 CREATE TABLE IF NOT EXISTS callback_deliveries (
