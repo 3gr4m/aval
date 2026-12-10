@@ -64,6 +64,11 @@ export interface AppConfig {
    * (device auth and passkey login refuse them). Empty or absent: no check beyond enrollment.
    */
   allowedSubjects?: string[]
+  /**
+   * AVAL_BLOCKED_SUBJECTS: people the operator stopped, with or without open sign-up. Refused at
+   * enrollment, passkey login, on every device call and on every agent call with their credentials.
+   */
+  blockedSubjects?: string[]
   /** Header with the client address set by the edge (AVAL_CLIENT_IP_HEADER); absent = socket address. */
   clientIpHeader?: string
   /** Calls per minute per address to the routes anyone can call (AVAL_OPEN_RATE_LIMIT). */
@@ -217,9 +222,11 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
   const allowed = cfg.allowedSubjects?.length && !cfg.openSignup ? new Set(cfg.allowedSubjects) : null
   /**
    * With an allow-list (and no open signup), only listed subjects keep using their devices, passkeys
-   * and agent keys. A subject starting with `*` is never a person (reserved).
+   * and agent keys. A blocked subject (AVAL_BLOCKED_SUBJECTS) never does, and a subject starting with
+   * `*` is never a person (reserved).
    */
-  const subjectAllowed = (subject: string) => !!subject && !subject.startsWith("*") && (!allowed || allowed.has(subject))
+  const blocked = new Set(cfg.blockedSubjects ?? [])
+  const subjectAllowed = (subject: string) => !!subject && !subject.startsWith("*") && !blocked.has(subject) && (!allowed || allowed.has(subject))
   /** Owner of the env credentials (`clients`). */
   const defaultOwner = cfg.defaultOwner || (cfg.allowedSubjects?.length === 1 ? cfg.allowedSubjects[0]! : null)
   // Names a PWA-created credential may not take: they mean something instance-wide (policy, webhooks
