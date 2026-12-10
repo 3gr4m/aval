@@ -9,6 +9,7 @@ export interface RetentionCounts {
   standing: number
   batches: number
   webhooks: number
+  events: number
 }
 
 /**
@@ -19,13 +20,14 @@ export interface RetentionCounts {
  * 1. standing approvals revoked, expired or used up;
  * 2. requests in a final state (by `decided_at`, `expires_at` and `executed_at`), with their events,
  *    receipts (`grants`, `grant_uses`), callback and webhook deliveries;
- * 3. signed batches none of whose requests remain, and delivered or dead webhook deliveries.
+ * 3. signed batches none of whose requests remain, delivered or dead webhook deliveries, and
+ *    instance events not tied to a request (enrollments, logins, agent keys…).
  */
 export async function purgeRetention(db: Db, days: number, opts: { batchSize?: number; maxBatches?: number; now?: Date } = {}): Promise<RetentionCounts | null> {
   const size = opts.batchSize ?? 500
   const maxBatches = opts.maxBatches ?? 20
   const cutoff = new Date((opts.now ?? new Date()).getTime() - days * 86_400_000)
-  const out: RetentionCounts = { decisions: 0, standing: 0, batches: 0, webhooks: 0 }
+  const out: RetentionCounts = { decisions: 0, standing: 0, batches: 0, webhooks: 0, events: 0 }
   for (let i = 0; i < maxBatches; i++) {
     const done = await db.tx(async (q) => {
       const lock = await q<{ ok: boolean }>("SELECT pg_try_advisory_xact_lock(7413003) AS ok")
@@ -64,11 +66,13 @@ export async function purgeRetention(db: Db, days: number, opts: { batchSize?: n
            SELECT id FROM webhook_deliveries WHERE status <> 'pending' AND created_at < $1 LIMIT $2)`,
         [cutoff, size],
       )
+      const ev = await q("DELETE FROM events WHERE id IN (SELECT id FROM events WHERE decision_id IS NULL AND at < $1 LIMIT $2)", [cutoff, size])
       out.standing += st.rowCount
       out.decisions += ids.length
       out.batches += b.rowCount
       out.webhooks += w.rowCount
-      return Math.max(st.rowCount, ids.length, b.rowCount, w.rowCount) < size
+      out.events += ev.rowCount
+      return Math.max(st.rowCount, ids.length, b.rowCount, w.rowCount, ev.rowCount) < size
     })
     if (done === null) return null
     if (done) break

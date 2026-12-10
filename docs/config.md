@@ -85,7 +85,9 @@ on the device. The signing passkey (or an enrolled watch key) is only needed to 
    servers and webhook origins are reserved). They use the `default_client` limits of `AVAL_POLICY`.
 4. Account deletion: `POST /api/me/delete/options` then `POST /api/me/delete` with a fresh assertion
    of the person's passkey deletes their devices, passkeys, agent keys, requests (with receipts,
-   events, standing approvals and pending deliveries). The account at the identity provider is not
+   events, standing approvals and callback deliveries), every webhook delivery about them whatever
+   its status (requests, batches, `person.created`) and the instance events that name their devices
+   or passkeys. Your webhook receivers keep what they already received. The account at the identity provider is not
    Aval's: the operator's integration deletes it, prompted by the `person.deleted` webhook
    ([webhooks.md](webhooks.md#person-events)).
 
@@ -131,10 +133,10 @@ in batches of 500) deletes, when every timestamp of the row is older than N days
    deliveries. Open requests are never touched, nor a request whose standing approval is still on
    the books;
 2. standing approvals revoked, expired or used up;
-3. signed batches none of whose requests remain, and delivered or dead webhook deliveries.
+3. signed batches none of whose requests remain, delivered or dead webhook deliveries, and
+   instance events not tied to a request (device enrollments, logins, agent keys created).
 
-Instance events not tied to a request (device enrollments, agent keys created) and devices,
-passkeys and agent keys are kept: they go with account deletion or revocation.
+Devices, passkeys and agent keys are kept: they go with account deletion or revocation.
 
 ## Terms and Privacy pages
 

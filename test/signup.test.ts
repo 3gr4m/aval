@@ -308,14 +308,17 @@ describe("person webhook events", () => {
     const w = await world({}, { emitter: createEmitter(hooks, ORIGIN) })
     const bob = await enroll(w.app, "bob")
     await enroll(w.app, "bob") // a second device: not a new person
+    const before = (await w.db.query<{ hook_id: string; event_type: string; body: string }>("SELECT hook_id, event_type, body FROM webhook_deliveries")).rows
+    expect(before.map((r) => [r.hook_id, r.event_type])).toEqual([["people", "person.created"]])
+    const created = JSON.parse(before[0]!.body)
+    expect(created).toMatchObject({ type: "person.created", data: { subject: "bob" } })
+    expect(Object.keys(created.data).sort()).toEqual(["created_at", "subject"])
     const o = await w.as(bob)("POST", "/api/me/delete/options", {})
     expect((await w.as(bob)("POST", "/api/me/delete", { ticket: o.body.ticket, webauthn: bob.authn.get(o.body.options.challenge) })).status).toBe(200)
     const rows = (await w.db.query<{ hook_id: string; event_type: string; body: string }>("SELECT hook_id, event_type, body FROM webhook_deliveries ORDER BY created_at")).rows
-    expect(rows.map((r) => [r.hook_id, r.event_type])).toEqual([["people", "person.created"], ["people", "person.deleted"]])
-    const created = JSON.parse(rows[0]!.body)
-    const deleted = JSON.parse(rows[1]!.body)
-    expect(created).toMatchObject({ type: "person.created", data: { subject: "bob" } })
-    expect(Object.keys(created.data).sort()).toEqual(["created_at", "subject"])
+    // the person.created delivery carried the subject: deleting the account removed it
+    expect(rows.map((r) => [r.hook_id, r.event_type])).toEqual([["people", "person.deleted"]])
+    const deleted = JSON.parse(rows[0]!.body)
     expect(deleted).toMatchObject({ type: "person.deleted", data: { subject: "bob" } })
     expect(Object.keys(deleted.data).sort()).toEqual(["deleted_at", "subject"])
     expect(new Date(deleted.data.deleted_at).getTime()).toBeGreaterThan(Date.now() - 60_000)

@@ -87,7 +87,7 @@ the person's OIDC subject and a timestamp, nothing else. Only destinations that 
 | Event | When | `data` |
 |---|---|---|
 | `person.created` | a subject enrolled their first device (sign-up) | `{subject, created_at}` |
-| `person.deleted` | a person completed account deletion (`POST /api/me/delete`); everything of theirs on the instance is gone | `{subject, deleted_at}` |
+| `person.deleted` | a person completed account deletion (`POST /api/me/delete`); everything of theirs on the instance is gone, including earlier webhook deliveries about them (this one stays until retention) | `{subject, deleted_at}` |
 
 ```json
 {"type": "person.deleted", "timestamp": "2026-12-10T12:00:00.000Z", "data": {"subject": "248289761001", "deleted_at": "2026-12-10T12:00:00.000Z"}}

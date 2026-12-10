@@ -118,25 +118,25 @@ export interface Emitter {
 
 export function createEmitter(hooks: WebhookConfig[], publicOrigin: string): Emitter {
   const wants = (h: WebhookConfig, type: WebhookEvent, client: string) => h.events.includes(type) && (!h.origins || h.origins.includes(client))
-  async function enqueue(q: Db["query"], h: WebhookConfig, type: WebhookEvent, decisionId: string | null, data: unknown) {
+  async function enqueue(q: Db["query"], h: WebhookConfig, type: WebhookEvent, decisionId: string | null, owner: string | null | undefined, data: unknown) {
     const id = `msg_${randomToken(18)}`
     const body = JSON.stringify({ type, timestamp: new Date().toISOString(), data })
-    await q("INSERT INTO webhook_deliveries (id, hook_id, event_type, decision_id, body) VALUES ($1,$2,$3,$4,$5)", [id, h.id, type, decisionId, body])
+    await q("INSERT INTO webhook_deliveries (id, hook_id, event_type, decision_id, owner_subject, body) VALUES ($1,$2,$3,$4,$5,$6)", [id, h.id, type, decisionId, owner ?? null, body])
   }
   return {
     async decision(q, type, row) {
-      for (const h of hooks) if (wants(h, type, row.client)) await enqueue(q, h, type, row.id, { decision: decisionData(row, publicOrigin, !!h.include_action) })
+      for (const h of hooks) if (wants(h, type, row.client)) await enqueue(q, h, type, row.id, row.owner_subject, { decision: decisionData(row, publicOrigin, !!h.include_action) })
     },
     async batch(q, batchId, rows) {
       for (const h of hooks) {
         const mine = rows.filter((r) => wants(h, "batch.decided", r.client))
-        if (mine.length) await enqueue(q, h, "batch.decided", null, { batch_id: batchId, decided_via: mine[0]!.decided_via ?? "passkey", items: mine.map((r) => decisionData(r, publicOrigin, !!h.include_action)) })
+        if (mine.length) await enqueue(q, h, "batch.decided", null, mine[0]!.owner_subject, { batch_id: batchId, decided_via: mine[0]!.decided_via ?? "passkey", items: mine.map((r) => decisionData(r, publicOrigin, !!h.include_action)) })
       }
     },
     async person(q, type, subject) {
       const at = new Date().toISOString()
       const data = { subject, [type === "person.created" ? "created_at" : "deleted_at"]: at }
-      for (const h of hooks) if (h.events.includes(type)) await enqueue(q, h, type, null, data)
+      for (const h of hooks) if (h.events.includes(type)) await enqueue(q, h, type, null, subject, data)
     },
   }
 }

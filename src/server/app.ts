@@ -147,10 +147,10 @@ const NOT_ANOTHER_PERSON = (table: string) => `NOT EXISTS (SELECT 1 FROM devices
  * and MAX_PUSH_PER_PERSON across the person's devices (of that kind); older ones are dropped.
  */
 async function keepNewestPush(q: Db["query"], table: "push_subscriptions" | "apns_tokens", key: "endpoint" | "token", dev: { id: string; subject: string }): Promise<void> {
-  await q(`DELETE FROM ${table} WHERE ${key} IN (SELECT ${key} FROM ${table} WHERE device_id = $1 ORDER BY created_at DESC, ${key} OFFSET $2)`, [dev.id, MAX_PUSH_PER_DEVICE])
+  await q(`DELETE FROM ${table} WHERE ${key} IN (SELECT ${key} FROM ${table} WHERE device_id = $1 ORDER BY seq DESC OFFSET $2)`, [dev.id, MAX_PUSH_PER_DEVICE])
   await q(
     `DELETE FROM ${table} WHERE ${key} IN (
-       SELECT t.${key} FROM ${table} t JOIN devices d ON d.id = t.device_id WHERE d.subject = $1 ORDER BY t.created_at DESC, t.${key} OFFSET $2)`,
+       SELECT t.${key} FROM ${table} t JOIN devices d ON d.id = t.device_id WHERE d.subject = $1 ORDER BY t.seq DESC OFFSET $2)`,
     [dev.subject, MAX_PUSH_PER_PERSON],
   )
 }
@@ -578,7 +578,7 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
     })
     if (enrolled && typeof enrolled === "object") return refuseSignup(c, enrolled)
     if (enrolled === false) {
-      await logEvent(db.query, null, "credential_conflict", { credential_id: cred.id, subject })
+      await logEvent(db.query, null, "credential_conflict", { credential_id: cred.id, subject_sha256: sha256hex(subject) })
       return c.json({ error: "credential_conflict", error_description: "this passkey already belongs to another account" }, 409)
     }
     return c.json({ device_token: token, device_id: deviceId, credential_id: cred.id })
@@ -1019,7 +1019,7 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
     const ok = await db.tx(async (q) => {
       const r = await q(
         `INSERT INTO push_subscriptions (endpoint, device_id, keys) VALUES ($1,$2,$3)
-         ON CONFLICT (endpoint) DO UPDATE SET device_id = EXCLUDED.device_id, keys = EXCLUDED.keys, created_at = now(), failures = 0
+         ON CONFLICT (endpoint) DO UPDATE SET device_id = EXCLUDED.device_id, keys = EXCLUDED.keys, seq = nextval('push_seq'), failures = 0
           WHERE ${NOT_ANOTHER_PERSON("push_subscriptions")}
          RETURNING endpoint`,
         [endpoint, dev.id, JSON.stringify({ p256dh: keys.p256dh, auth: keys.auth }), dev.subject],
@@ -1042,7 +1042,7 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
     const ok = await db.tx(async (q) => {
       const r = await q(
         `INSERT INTO apns_tokens (token, device_id, env) VALUES ($1,$2,$3)
-         ON CONFLICT (token) DO UPDATE SET device_id = EXCLUDED.device_id, env = EXCLUDED.env, created_at = now(), failures = 0
+         ON CONFLICT (token) DO UPDATE SET device_id = EXCLUDED.device_id, env = EXCLUDED.env, seq = nextval('push_seq'), failures = 0
           WHERE ${NOT_ANOTHER_PERSON("apns_tokens")}
          RETURNING token`,
         [token, dev.id, env, dev.subject],
@@ -1204,11 +1204,24 @@ export function sameAction(d: Granted["authorization_details"][number], a: Recor
 export async function deletePerson(q: Db["query"], subject: string): Promise<Record<string, number>> {
   const decisions = (await q<{ id: string }>("SELECT id FROM decisions WHERE owner_subject = $1", [subject])).rows.map((r) => r.id)
   const devices = (await q<{ id: string }>("SELECT id FROM devices WHERE subject = $1", [subject])).rows.map((r) => r.id)
+  const passkeys = (await q<{ id: string }>("SELECT id FROM credentials WHERE subject = $1", [subject])).rows.map((r) => r.id)
   await q("DELETE FROM grant_uses WHERE jti IN (SELECT jti FROM grants WHERE decision_id = ANY($1))", [decisions])
   await q("DELETE FROM grants WHERE decision_id = ANY($1)", [decisions])
   await q("DELETE FROM callback_deliveries WHERE decision_id = ANY($1)", [decisions])
-  await q("DELETE FROM webhook_deliveries WHERE decision_id = ANY($1) AND status = 'pending'", [decisions])
-  await q("DELETE FROM events WHERE decision_id = ANY($1) OR (decision_id IS NULL AND data->>'device_id' = ANY($2))", [decisions, devices])
+  // Every webhook delivery about the person, whatever its status (the receiver already has the
+  // delivered ones): their requests, batches and person events. Rows from before the owner column
+  // are matched on the body.
+  await q(
+    `DELETE FROM webhook_deliveries WHERE decision_id = ANY($1) OR owner_subject = $2
+       OR (owner_subject IS NULL AND ((body::jsonb -> 'data' ->> 'subject') = $2 OR (body::jsonb -> 'data' -> 'items') @> jsonb_build_array(jsonb_build_object('owner', $2::text))))`,
+    [decisions, subject],
+  )
+  await q(
+    `DELETE FROM events WHERE decision_id = ANY($1)
+       OR (decision_id IS NULL AND (data->>'device_id' = ANY($2) OR data->>'by' = ANY($2) OR data->>'enrolled_by' = ANY($2)
+                                    OR data->>'credential_id' = ANY($3) OR data->>'subject' = $4))`,
+    [decisions, devices, passkeys, subject],
+  )
   await q("DELETE FROM standing_approvals WHERE owner_subject = $1", [subject])
   const d = await q("DELETE FROM decisions WHERE owner_subject = $1", [subject])
   await q("DELETE FROM push_subscriptions WHERE device_id = ANY($1)", [devices])

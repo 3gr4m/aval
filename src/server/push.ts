@@ -233,7 +233,7 @@ export function createNotifier(opts: {
     if (opts.retentionDays && now.getTime() - retentionAt >= (opts.retentionEveryMs ?? 3600_000)) {
       retentionAt = now.getTime()
       const n = await purgeRetention(db, opts.retentionDays, { now })
-      if (n && (n.decisions || n.standing || n.batches || n.webhooks)) console.log(`retention: deleted ${n.decisions} requests, ${n.standing} standing approvals, ${n.batches} batches, ${n.webhooks} webhook deliveries`)
+      if (n && (n.decisions || n.standing || n.batches || n.webhooks || n.events)) console.log(`retention: deleted ${n.decisions} requests, ${n.standing} standing approvals, ${n.batches} batches, ${n.webhooks} webhook deliveries, ${n.events} instance events`)
     }
   }
 

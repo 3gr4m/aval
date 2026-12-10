@@ -594,7 +594,9 @@ export function createV2Service(ctx: V2Context): V2Service {
       row = await ctx.expireIfDue(row)
       while (OPEN.includes(row.state) && Date.now() < deadline && !signal?.aborted) {
         await sleep(Math.min(ctx.pollMs, Math.max(deadline - Date.now(), 0)))
-        row = await ctx.expireIfDue((await load(row.id, requesterOf(row)))!)
+        const fresh = await load(row.id, requesterOf(row))
+        if (!fresh) return invalid("the request no longer exists", 404, "not_found") // e.g. its owner deleted the account
+        row = await ctx.expireIfDue(fresh)
       }
       if (OPEN.includes(row.state)) return { status: 202, body: { id: row.id, kind: row.kind, state: "pending", retry_after: waitS > 0 ? 0 : 5, ...urlOf(row.id) } }
       return { status: 200, body: await result(row) }
