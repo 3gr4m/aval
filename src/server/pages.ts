@@ -135,15 +135,25 @@ export function pagesPresent(dir: string | undefined, publicOrigin: string): Rec
   return { terms: url("terms"), privacy: url("privacy") }
 }
 
-/** `GET /terms` and `GET /privacy`: the page, or 404 when the file (or AVAL_PAGES_DIR) is absent. Read on each request. */
+/**
+ * `GET /terms` and `GET /privacy`: the page, or 404 when the file (or AVAL_PAGES_DIR) is absent. The
+ * file is read and rendered at most once per `cacheMs` (an edit shows up within that).
+ */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-export function mountPages(app: Hono<any>, opts: { pagesDir: string | undefined; basePath: string }): void {
+export function mountPages(app: Hono<any>, opts: { pagesDir: string | undefined; basePath: string; cacheMs?: number }): void {
+  const cache = new Map<PageName, { html: string | null; until: number }>()
   for (const name of Object.keys(PAGES) as PageName[]) {
     app.get(`/${name}`, (c) => {
-      const md = readPage(opts.pagesDir, name)
-      if (md === null) return c.json({ error: "not_found" }, 404)
+      const now = Date.now()
+      let hit = cache.get(name)
+      if (!hit || hit.until <= now) {
+        const md = readPage(opts.pagesDir, name)
+        hit = { html: md === null ? null : renderPage(name, md, opts.basePath), until: now + (opts.cacheMs ?? 60_000) }
+        cache.set(name, hit)
+      }
+      if (hit.html === null) return c.json({ error: "not_found" }, 404)
       c.header("cache-control", "no-cache")
-      return c.html(renderPage(name, md, opts.basePath))
+      return c.html(hit.html)
     })
   }
 }
