@@ -586,13 +586,14 @@ export function createV2Service(ctx: V2Context): V2Service {
   /**
    * Hold and re-ask: waits up to `waitS` for a final state; 200 with the result, or 202 pending.
    * Stops early (pending) when `signal` aborts (the caller went away). A credential already holding
-   * `maxHolds` calls gets a plain read (pending answers carry retry_after 5).
+   * `maxHolds` calls gets a plain read (pending answers carry retry_after 5); so does a person whose
+   * agent keys, together, already hold `maxHolds` (several keys do not multiply the cap).
    */
   async function hold(row: DecisionRow, waitS: number, signal?: AbortSignal): Promise<V2Outcome> {
-    const client = `${row.owner_subject ?? ""}\n${row.client}` // holds count per credential of each person
-    const held = holds.get(client) ?? 0
-    if (waitS > 0 && held >= maxHolds) waitS = 0
-    if (waitS > 0) holds.set(client, held + 1)
+    const owner = row.owner_subject ?? ""
+    const keys = [`c:${owner}\n${row.client}`, ...(row.credential_id?.startsWith("ak_") ? [`p:${owner}`] : [])]
+    if (waitS > 0 && keys.some((k) => (holds.get(k) ?? 0) >= maxHolds)) waitS = 0
+    if (waitS > 0) for (const k of keys) holds.set(k, (holds.get(k) ?? 0) + 1)
     try {
       const deadline = Date.now() + waitS * 1000
       row = await ctx.expireIfDue(row)
@@ -606,9 +607,11 @@ export function createV2Service(ctx: V2Context): V2Service {
       return { status: 200, body: await result(row) }
     } finally {
       if (waitS > 0) {
-        const n = (holds.get(client) ?? 1) - 1
-        if (n > 0) holds.set(client, n)
-        else holds.delete(client)
+        for (const k of keys) {
+          const n = (holds.get(k) ?? 1) - 1
+          if (n > 0) holds.set(k, n)
+          else holds.delete(k)
+        }
       }
     }
   }

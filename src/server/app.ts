@@ -155,6 +155,25 @@ async function keepNewestPush(q: Db["query"], table: "push_subscriptions" | "apn
   )
 }
 
+/** Live passkey devices (browsers, apps) one person keeps; a new one retires the least recently used. */
+export const MAX_DEVICES_PER_PERSON = 20
+
+/** After a new passkey device of `subject`: retires the least recently used beyond the cap (watches apart). */
+async function retireExtraDevices(q: Db["query"], subject: string): Promise<void> {
+  const gone = await q<{ id: string }>(
+    `UPDATE devices SET revoked_at = now() WHERE id IN (
+       SELECT id FROM devices WHERE subject = $1 AND kind <> 'watch' AND revoked_at IS NULL
+        ORDER BY coalesce(last_seen_at, created_at) DESC, created_at DESC OFFSET $2)
+     RETURNING id`,
+    [subject, MAX_DEVICES_PER_PERSON],
+  )
+  const ids = gone.rows.map((r) => r.id)
+  if (!ids.length) return
+  await q("DELETE FROM push_subscriptions WHERE device_id = ANY($1)", [ids])
+  await q("DELETE FROM apns_tokens WHERE device_id = ANY($1)", [ids])
+  for (const id of ids) await logEvent(q, null, "device_retired", { device_id: id })
+}
+
 /** Live agent credentials one person may hold, unless AVAL_MAX_KEYS_PER_PERSON says otherwise. */
 const MAX_AGENT_KEYS = 20
 const AGENT_KEY_NAME = /^[a-z0-9][a-z0-9-]{0,39}$/
@@ -581,6 +600,7 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
       if (!up.rows[0]) return false
       await q("INSERT INTO devices (id, token_hash, subject, credential_id, name) VALUES ($1,$2,$3,$4,$5)", [deviceId, sha256hex(token), subject, cred.id, name])
       await logEvent(q, null, "device_enrolled", { device_id: deviceId, credential_id: cred.id, name })
+      await retireExtraDevices(q, subject)
       if (isNew && countsSignups) {
         await q("DELETE FROM signups WHERE at < now() - interval '2 days'")
         await q("INSERT INTO signups (source_sha256) VALUES ($1)", [sha256hex(`signup:${source}`)])
@@ -635,6 +655,7 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
       await q("UPDATE credentials SET counter = $2, last_used_at = now() WHERE id = $1", [cred.id, v.authenticationInfo.newCounter])
       await q("INSERT INTO devices (id, token_hash, subject, credential_id, name) VALUES ($1,$2,$3,$4,$5)", [deviceId, sha256hex(token), cred.subject, cred.id, name])
       await logEvent(q, null, "device_login", { device_id: deviceId, credential_id: cred.id, name })
+      await retireExtraDevices(q, cred.subject)
     })
     return c.json({ device_token: token, device_id: deviceId, credential_id: cred.id })
   })
