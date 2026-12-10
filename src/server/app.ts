@@ -207,11 +207,16 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
   // Every route: bounded request bodies (read before any handler), security headers.
   app.use("*", bodyLimit({ maxSize: cfg.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES, onError: (c) => c.json({ error: "payload_too_large", error_description: `body larger than ${cfg.maxBodyBytes ?? DEFAULT_MAX_BODY_BYTES} bytes` }, 413) }))
   app.use("*", securityHeaders(cfg))
-  // Routes anyone can call (they create tickets): a per-address rate limit.
+  // Routes anyone can call: a per-address rate limit. Those that create tickets get the open limit;
+  // those that consume them a wider one (a pairing watch polls until approved).
   const openLimiter = new RateLimiter(cfg.openRateLimit ?? DEFAULT_OPEN_RATE_LIMIT)
-  for (const path of ["/api/login/options", "/api/enroll/options", "/api/watch/enroll/start"]) {
+  const verifyLimiter = new RateLimiter(4 * (cfg.openRateLimit ?? DEFAULT_OPEN_RATE_LIMIT))
+  for (const [path, limiter] of [
+    ["/api/login/options", openLimiter], ["/api/enroll/options", openLimiter], ["/api/watch/enroll/start", openLimiter],
+    ["/api/login/verify", verifyLimiter], ["/api/enroll/verify", verifyLimiter], ["/api/watch/enroll/poll", verifyLimiter],
+  ] as const) {
     app.use(path, async (c, next) => {
-      const wait = openLimiter.hit(clientAddress(c, cfg.clientIpHeader))
+      const wait = limiter.hit(clientAddress(c, cfg.clientIpHeader))
       if (wait) {
         c.header("retry-after", String(wait))
         return c.json({ error: "slow_down", error_description: "too many attempts from this address; wait a moment" }, 429)
@@ -688,12 +693,13 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
     return r.rows.length === 1 ? r.rows[0]! : null // two live enrollments with one code: refuse, the watch starts again
   }
   const noEnrollment = (c: Context) => c.json({ error: "not_found", error_description: "code not found or expired; check the watch" }, 404)
-  // Pairing codes are 6 digits and anyone with an account may type one: a per-person rate limit keeps
-  // a person from sweeping the codes of watches being paired by someone else.
+  // Pairing codes are 6 digits and anyone with an account may type one: a per-person and a per-address
+  // rate limit keep a person (or many accounts from one network) from sweeping the codes of watches
+  // being paired by someone else.
   const codeLimiter = new RateLimiter(cfg.openRateLimit ?? DEFAULT_OPEN_RATE_LIMIT)
   for (const path of ["/api/watch/enroll/lookup", "/api/watch/enroll/approve"]) {
     app.use(path, async (c, next) => {
-      const wait = codeLimiter.hit(c.get("device").subject)
+      const wait = Math.max(codeLimiter.hit(`s:${c.get("device").subject}`), codeLimiter.hit(`a:${clientAddress(c, cfg.clientIpHeader)}`))
       if (wait) return slowDown(c, wait)
       await next()
     })

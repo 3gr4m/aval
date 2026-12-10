@@ -9,6 +9,7 @@ import type { DecisionView } from "../src/core/types.js"
 import { createApp, type AppConfig, type Deps } from "../src/server/app.js"
 import { migrate } from "../src/server/db.js"
 import { IdentityError } from "../src/server/identity.js"
+import { addressBucket, RateLimiter } from "../src/server/limits.js"
 import { Policy } from "../src/server/policy.js"
 import { receiptSigner } from "../src/server/receipts.js"
 import { memoryDb } from "./helpers/pglite.js"
@@ -174,5 +175,62 @@ describe("blocked subjects (AVAL_BLOCKED_SUBJECTS)", () => {
   it("blocking the default owner stops the env credentials too", async () => {
     const w = await world({ blockedSubjects: ["alice"] })
     expect((await call(w.app, "POST", "/v2/requests", { token: SECRET, body: job() })).status).toBe(403)
+  })
+})
+
+describe("rate limiter and client address", () => {
+  it("IPv6 counts per /64, IPv4-mapped as IPv4, anything else as is", () => {
+    expect(addressBucket("2001:db8:1:2::1")).toBe("2001:db8:1:2::/64")
+    expect(addressBucket("2001:0db8:0001:0002:ffff:ffff:ffff:ffff")).toBe("2001:db8:1:2::/64")
+    expect(addressBucket("[2001:db8::1]")).toBe("2001:db8:0:0::/64")
+    expect(addressBucket("fe80::1%eth0")).toBe("fe80:0:0:0::/64")
+    expect(addressBucket("::ffff:198.51.100.7")).toBe("198.51.100.7")
+    expect(addressBucket("64:ff9b::198.51.100.7")).toBe("64:ff9b:0:0::/64")
+    expect(addressBucket("198.51.100.7")).toBe("198.51.100.7")
+    expect(addressBucket("unknown")).toBe("unknown")
+  })
+
+  it("memory stays bounded and a new window drops the old one", () => {
+    const rl = new RateLimiter(1, 60_000, 1000)
+    for (let i = 0; i < 50_000; i++) rl.hit(`k${i}`, 1_000)
+    expect(rl.size).toBeLessThanOrEqual(1000)
+    expect(rl.hit("k49999", 1_000)).toBeGreaterThan(0) // the newest keys are still counted
+    rl.hit("x", 61_000)
+    expect(rl.size).toBe(1)
+    const t0 = performance.now()
+    const big = new RateLimiter(120)
+    for (let i = 0; i < 300_000; i++) big.hit(`2001:db8::${i.toString(16)}`, 5_000)
+    expect(performance.now() - t0).toBeLessThan(2_000) // linear, no scan per hit
+  })
+
+  it("the per-address sign-up limit and the open routes count an IPv6 /64 as one address", async () => {
+    const w = await world({ newPeoplePerIpPerDay: 1 })
+    await enroll(w.app, "a1", "2001:db8:1:2::1")
+    expect((await enrollOptions(w.app, "a2", "2001:db8:1:2::2")).status).toBe(429)
+    expect((await enrollOptions(w.app, "a3", "2001:db8:1:3::1")).status).toBe(200)
+    const lim = await world({ openRateLimit: 2 })
+    for (let i = 0; i < 2; i++) expect((await call(lim.app, "POST", "/api/login/options", { body: {}, ip: `2001:db8:9:9::${i + 1}` })).status).toBe(200)
+    expect((await call(lim.app, "POST", "/api/login/options", { body: {}, ip: "2001:db8:9:9::ff" })).status).toBe(429)
+  })
+
+  it("the routes that consume tickets are limited per address too", async () => {
+    const w = await world({ openRateLimit: 2 })
+    const statuses: number[] = []
+    for (let i = 0; i < 9; i++) statuses.push((await call(w.app, "POST", "/api/enroll/verify", { body: { ticket: `x${i}` }, ip: "198.51.100.1" })).status)
+    expect(statuses.slice(0, 8).every((s) => s === 400)).toBe(true)
+    expect(statuses[8]).toBe(429)
+    for (const path of ["/api/login/verify", "/api/watch/enroll/poll"]) {
+      let last = 0
+      for (let i = 0; i < 9; i++) last = (await call(w.app, "POST", path, { body: { ticket: `x${i}` }, ip: "198.51.100.2" + path.length })).status
+      expect(last, path).toBe(429)
+    }
+  })
+
+  it("watch pairing codes are limited per address as well as per person", async () => {
+    const w = await world({ openRateLimit: 3 })
+    const people = [await enroll(w.app, "p1"), await enroll(w.app, "p2")]
+    const statuses: number[] = []
+    for (let i = 0; i < 4; i++) statuses.push((await call(w.app, "POST", "/api/watch/enroll/lookup", { body: { code: "000000" }, token: people[i % 2]!.token, ip: "198.51.100.3" })).status)
+    expect(statuses).toEqual([404, 404, 404, 429])
   })
 })
