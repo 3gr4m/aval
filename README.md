@@ -57,13 +57,20 @@ Required environment (full reference in [docs/config.md](docs/config.md)):
 |---|---|
 | `AVAL_DATABASE_URL` | Postgres connection string; the schema is applied at boot |
 | `AVAL_PUBLIC_ORIGIN` | Where approvers open the PWA (`https://aval.example.com`, or under a path: `https://aval.example.com/a/acme`, see [docs/config.md](docs/config.md#running-under-a-path)); passkeys need https except on localhost |
-| `AVAL_INTERNAL_HOSTS` | Hosts that may call the agent API (`/v2`, `/mcp`, `/rs`); keep them off the internet |
+| `AVAL_INTERNAL_HOSTS` | Hosts that may call the agent API (`/v2`, `/mcp`, `/rs`); keep them off the internet (or expose `/v2` and `/mcp` with `AVAL_AGENT_ROUTES=public`) |
 | `AVAL_RECEIPT_KEY` | Ed25519 private JWK that signs receipts (public key at `/.well-known/aval-jwks.json`) |
 | `AVAL_OIDC_ISSUER`, `AVAL_OIDC_CLIENT_ID` | OIDC provider and public (PKCE) client used to enroll devices |
-| `AVAL_ALLOWED_SUBJECTS` | OIDC `sub` values of the approvers |
-| `AVAL_CLIENT_SECRET_<NAME>` | One bearer token per requester (agent, gateway, machine) |
+| `AVAL_ALLOWED_SUBJECTS` | OIDC `sub` values of the people who may use it (or `AVAL_OPEN_SIGNUP=true`) |
+| `AVAL_CLIENT_SECRET_<NAME>` | Optional: one bearer token per requester (agent, gateway, machine), owned by `AVAL_DEFAULT_OWNER` |
 
-Then sign in to the PWA, enroll a passkey, and point an agent at the internal host.
+Then sign in to the PWA, create your signing passkey, and point an agent at the internal host (or
+create an agent key in Settings).
+
+One instance can serve several people. Each person signs in with their normal OIDC login, creates a
+signing passkey on their devices and sees only their own requests, devices, standing approvals and
+agent keys; requests opened with a person's agent key (or, for the instance credentials, the default
+owner's) go to that person alone. There are no accounts or tenants to manage beyond the identity
+provider: one server, one database ([docs/config.md](docs/config.md#people-and-ownership)).
 
 A Docker Swarm example (stock Node image, the built `dist/` on a host directory, configuration in
 Docker secrets) is in [examples/docker-swarm](examples/docker-swarm).
@@ -130,11 +137,13 @@ only offers "Other devices" (QR/security key) when creating the passkey.
 | `POST /rs/grants/consume`, `POST /rs/decisions/:id/result` | resource server | checks and consumes a receipt (exact tool and input, one use per action); reports the result |
 | `/api/*` | PWA / native apps | enrollment (OIDC + passkey), inbox, signed batches, push, devices |
 | `GET /api/standing`, `POST /api/standing/:id/revoke` | device (not the watch) | standing approvals: list and revoke |
+| `/api/agent-keys`, `/api/me/delete` | device (not the watch) | the person's agent keys (list, create, revoke); account deletion (fresh passkey assertion) |
 | `/api/watch/*`, `POST /api/batches` with `watch_sig` | watch | approve on the wrist: a Secure Enclave key enrolled with the passkey signs the same batch challenge ([docs/watch.md](docs/watch.md)) |
 | `POST /api/decisions/:id/deny` | device or watch | denies without signing (denying grants nothing); same state, events and webhooks as a batch |
 | `GET /.well-known/aval-jwks.json` | anyone | public key of the receipts |
 
-`/v2/*`, `/mcp` and `/rs/*` only answer on the hosts in `AVAL_INTERNAL_HOSTS`. The v1 API
+`/v2/*`, `/mcp` and `/rs/*` only answer on the hosts in `AVAL_INTERNAL_HOSTS` (`/v2/*` and `/mcp`
+also on the public origin with `AVAL_AGENT_ROUTES=public`). The v1 API
 (`/agent/*`, CIBA) and its CLI were removed; see
 [docs/api-v2.md](docs/api-v2.md#removed-in-this-version).
 

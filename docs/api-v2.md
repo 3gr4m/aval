@@ -11,10 +11,16 @@ its CLI were removed: see [Removed in this version](#removed-in-this-version).
 
 ## Auth
 
-`Authorization: Bearer <secret>`, one secret per requester (`AVAL_CLIENT_SECRET_<NAME>`, see
-[config.md](config.md)). For now `/v2/*` only answers on the hosts in `AVAL_INTERNAL_HOSTS` (404
-elsewhere), like `/mcp` and `/rs/*`. The instance policy applies (`can_open`, `per_hour`,
-`max_pending`).
+`Authorization: Bearer <secret>`, one secret per requester: an `AVAL_CLIENT_SECRET_<NAME>` of the
+instance, or an agent key (`avk_…`) a person created in the PWA (see [config.md](config.md)).
+`/v2/*` answers on the hosts in `AVAL_INTERNAL_HOSTS` (404 elsewhere), like `/mcp` and `/rs/*`;
+with `AVAL_AGENT_ROUTES=public` also on the public origin, rate limited per address and per
+credential. The instance policy applies (`can_open`, `per_hour`, `max_pending`).
+
+**Ownership.** Every request belongs to one person, the owner of the credential that opened it
+(env credentials: `AVAL_DEFAULT_OWNER`; agent keys: whoever created them). Only that person's
+devices see and decide it, and the credential only sees requests it opened for that person. The
+receipt carries the owner in an `owner` claim (equal to `sub`, the approver who signed).
 
 ## Routes
 
