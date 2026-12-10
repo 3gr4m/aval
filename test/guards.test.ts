@@ -234,3 +234,22 @@ describe("rate limiter and client address", () => {
     expect(statuses).toEqual([404, 404, 404, 429])
   })
 })
+
+describe("MCP: one message per request", () => {
+  it("a JSON-RPC batch is refused before any tool runs; a single message still works", async () => {
+    const w = await world()
+    const bob = await enroll(w.app, "bob")
+    const key = await newKey(w, bob, "k")
+    const one = (id: number) => ({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "request_approval", arguments: { kind: "action", title: `Job ${id}`, action: { tool: "x", input: { i: id } }, wait: 0 } } })
+    for (const host of [RP, INT]) {
+      const r = await call(w.app, "POST", "/mcp", { token: key.secret, body: [1, 2, 3].map(one), host })
+      expect(r.status).toBe(400)
+      expect(r.body.error.code).toBe(-32600)
+    }
+    expect((await call(w.app, "POST", "/mcp", { token: key.secret, body: [one(1)], host: RP })).status).toBe(400)
+    expect(await count(w, "SELECT count(*) AS n FROM decisions")).toBe(0)
+    const single = await call(w.app, "POST", "/mcp", { token: key.secret, body: one(7), host: RP })
+    expect(single.status).toBe(200)
+    expect(await count(w, "SELECT count(*) AS n FROM decisions")).toBe(1)
+  })
+})
