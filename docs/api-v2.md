@@ -338,7 +338,7 @@ with `GET /.well-known/aval-jwks.json`. It is valid until 24 h after the decisio
 
 | Claim | What |
 |---|---|
-| `aud` | the requester (credential name) |
+| `aud` | the requester: the credential name for `AVAL_CLIENT_SECRET_<NAME>` credentials, `<owner>/<name>` for agent keys created in the PWA (names are only unique per person). Read it together with `owner` |
 | `sub` | the approver |
 | `decision_id`, `kind` | the request |
 | `decision` | `approved`, or `edited` when the approver changed the content |
@@ -417,7 +417,8 @@ An `action` or `action_with_content` request may carry `standing: { uses?, durat
 approver sees the terms ("Standing approval: … up to N uses, for X") and signs them with the rest
 of the request. Once approved, Aval keeps a standing record:
 
-1. **Match:** a later v2 request from the **same requester credential** whose kind, `tool` and
+1. **Match:** a later v2 request from the **same requester credential** (the same agent key, not
+   a new key with the same name; revoking a key ends its standing approvals) whose kind, `tool` and
    `input` (for `action_with_content`, the content as approved, after the approver's edits: every
    field, so one field different is a new request) are exactly equal: `sha256` of JCS(`{kind, tool, input}`). Title, context and metadata do not count.
    One byte different is a new request.

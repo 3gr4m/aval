@@ -283,6 +283,11 @@ CREATE INDEX IF NOT EXISTS devices_subject ON devices (subject);
 -- Per-person request limit (AVAL_PERSON_REQUESTS_PER_HOUR) and retention (AVAL_RETENTION_DAYS).
 CREATE INDEX IF NOT EXISTS decisions_owner_created ON decisions (owner_subject, created_at);
 CREATE INDEX IF NOT EXISTS decisions_batch ON decisions (batch_id);
+-- The credential behind a request and a standing approval: an agent key id (ak_...) or env:<name>.
+-- A standing approval matches only the credential it was granted to (a new key with the same name
+-- starts fresh), and revoking a key ends its standing approvals.
+ALTER TABLE decisions ADD COLUMN IF NOT EXISTS credential_id text;
+ALTER TABLE standing_approvals ADD COLUMN IF NOT EXISTS credential_id text;
 `
 
 /**
@@ -299,6 +304,16 @@ export async function migrate(db: Db, opts: { defaultOwner?: string | null } = {
     // Subjects starting with '*' are never people: anything enrolled under one is retired.
     await q("UPDATE devices SET revoked_at = now() WHERE subject LIKE '*%' AND revoked_at IS NULL")
     await q("UPDATE agent_credentials SET revoked_at = now() WHERE owner_subject LIKE '*%' AND revoked_at IS NULL")
+    // Standing approvals from before credential ids: the agent key live under that name when it was
+    // granted, else the env credential of that name.
+    await q(
+      `UPDATE standing_approvals s SET credential_id = coalesce(
+         (SELECT a.id FROM agent_credentials a
+           WHERE a.owner_subject = s.owner_subject AND a.name = s.client AND a.created_at <= s.created_at AND (a.revoked_at IS NULL OR a.revoked_at > s.created_at)
+           ORDER BY a.created_at DESC LIMIT 1),
+         'env:' || s.client)
+        WHERE s.credential_id IS NULL AND s.owner_subject IS NOT NULL`,
+    )
     if (opts.defaultOwner) await q("UPDATE decisions SET owner_subject = $1 WHERE owner_subject IS NULL", [opts.defaultOwner])
     await q(
       `UPDATE standing_approvals s SET owner_subject = d.owner_subject FROM decisions d
