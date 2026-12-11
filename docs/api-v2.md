@@ -445,6 +445,10 @@ of the request. Once approved, Aval keeps a standing record:
 (`AVAL_DIGEST_HOURS`) or rides along with the next push that goes out. Aval has no urgency or risk
 levels of its own: how to notify is the requester's call.
 
+A result reported as `failed` (`POST /v2/requests/:id/result`, MCP `report_result` or a resource
+server) pushes the request's owner (their devices only, not urgent) with the `summary`, and the PWA
+marks the request as failed. A result `ok` pushes nothing.
+
 ## Removed in this version
 
 API v1 was removed once every client had moved to v2 (HTTP `/v2/*` and MCP `/mcp`):

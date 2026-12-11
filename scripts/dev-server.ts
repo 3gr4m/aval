@@ -26,7 +26,7 @@ const app = createApp({
   cfg: { publicOrigin: ORIGIN, rpId: "localhost", internalHosts: ["127.0.0.1"], clients: new Map([["agent-dev", "dev"]]), defaultOwner: "approver-dev", agentBaseUrl: `http://127.0.0.1:${PORT}${BASE}`, oidc: { issuer: `${HOST}/fake-oidc`, clientId: "dev" }, vapidPublicKey: null, version: "dev", pagesDir: process.env.AVAL_PAGES_DIR },
   signer: await receiptSigner({ ...(await exportJWK(privateKey)), kid: "dev" }, ORIGIN),
   identity: { verify: async () => ({ subject: "approver-dev", name: "Approver (dev)" }) },
-  push: { kick() {}, sendToDevice: async () => 0, allowedEndpoint: () => true },
+  push: { kick() {}, sendToDevice: async () => 0, notifyFailed: async () => 0, allowedEndpoint: () => true },
   webDir: "dist/web",
 })
 // The fake OIDC provider lives at the host root, outside the instance (as a real provider would).

@@ -6,10 +6,25 @@ import { useEffect, useLayoutEffect, useRef, useState } from "preact/hooks"
 import { buildGranted, contentFieldKey } from "../core/aval"
 import { chatBubbles, hintAttachments, inputText, otherInput } from "../core/display"
 import type { Json } from "../core/jcs"
-import type { ActionDetail, ChatDisplay, EmailDisplay, StandingTerms, AuthorizationDetail, DecisionView, Draft, QuestionDetail } from "../core/types"
+import type { ActionDetail, ChatDisplay, EmailDisplay, ExecutionResult, StandingTerms, AuthorizationDetail, DecisionView, Draft, QuestionDetail } from "../core/types"
 import { prepareBatch, signPrepared, flushOutbox, queueDenials, type Prepared } from "./sign"
 
 export const onlyQuestions = (v: DecisionView) => v.authorization_details.every((x) => x.type === "aval_question")
+
+/**
+ * What the agent reported after an approval. A failure stands out (badge, summary) because the approval
+ * did not produce the action the person signed for.
+ */
+export function ResultNote({ r, compact }: { r: ExecutionResult; compact?: boolean }) {
+  const exit = r.exit_code !== undefined ? ` · exit code ${r.exit_code}` : ""
+  if (r.status === "ok") return compact ? null : <p>Executed {relTime(r.at)}{exit}{r.summary ? ` · ${r.summary}` : ""}</p>
+  return (
+    <div class="result-failed" role="status">
+      <div class="row"><span class="chip failed">Failed</span><span class="small">{compact ? "" : "The approved action did not complete · "}{relTime(r.at)}{exit}</span></div>
+      {r.summary && <div class="result-summary">{r.summary}</div>}
+    </div>
+  )
+}
 
 export function relTime(iso: string, future = false): string {
   const ms = new Date(iso).getTime() - Date.now()
@@ -538,7 +553,7 @@ export function DetailView(props: { d: DecisionView; initial?: Draft; select: bo
           <div class="label">{props.decisionLabel[d.state] ?? d.state}{d.decided_at ? ` ${relTime(d.decided_at)}` : ""}</div>
           {d.decided_via && d.decided_via !== "passkey" && d.decided_via !== "device" && <p class="small">{decidedViaText(d.decided_via)}</p>}
           {d.granted?.comment && <p>Comment: {d.granted.comment}</p>}
-          {d.result && <p class={d.result.status === "ok" ? "" : "error"}>{d.result.status === "ok" ? "Executed" : "Failed"} {relTime(d.result.at)}{d.result.exit_code !== undefined ? ` (exit code ${d.result.exit_code})` : ""}{d.result.summary ? ` — ${d.result.summary}` : ""}</p>}
+          {d.result && <ResultNote r={d.result} />}
           {props.events && <ul class="small">{props.events.map((e, i) => <li key={i}>{new Date(e.at).toLocaleString(undefined)} — {e.kind}</li>)}</ul>}
         </div>
       )}

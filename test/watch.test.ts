@@ -109,7 +109,7 @@ beforeAll(async () => {
     cfg: { publicOrigin: ORIGIN, rpId: RP, internalHosts: [INT], clients: new Map([["agent", SECRET]]), oidc: { issuer: "https://z", clientId: "c" }, defaultOwner: "owner", vapidPublicKey: null, version: "test" },
     signer,
     identity: { verify: async (t) => { if (t !== "ok") throw new IdentityError("no"); return { subject: "owner" } } },
-    push: { kick() {}, sendToDevice: async (deviceId, p) => { pushes.push({ deviceId, url: p.url, body: p.body }); return 1 }, allowedEndpoint: () => true },
+    push: { kick() {}, notifyFailed: async () => 0, sendToDevice: async (deviceId, p) => { pushes.push({ deviceId, url: p.url, body: p.body }); return 1 }, allowedEndpoint: () => true },
     pollMs: 50,
   })
   const o = await call("POST", "/api/enroll/options", { body: { id_token: "ok" } })

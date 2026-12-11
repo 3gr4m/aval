@@ -468,6 +468,9 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
     })
     if (!row) return { status: 409, body: { error: "not_approved", error_description: "only an approved request (allowed to this client) has a result" } }
     push.kick() // deliver the webhook now, without waiting for the next notification round
+    // A failure is told to the request's owner only (their own devices), after the commit and without
+    // holding up the agent's answer. Rows without an owner (legacy) notify nobody.
+    if (status === "failed" && row.owner_subject) void push.notifyFailed(row).catch((err) => console.error("push (failed):", (err as Error).message))
     return { status: 200, body: { id: row.id, result } }
   }
 

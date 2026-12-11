@@ -29,7 +29,7 @@ request's result with its receipt): see [api-v2.md](api-v2.md#callbacks).
 | `url` | Where the `POST` goes. Recommended: an address only reachable on the private network. |
 | `secret` or `secret_env` | HMAC secret. Format `whsec_<base64>` (Standard Webhooks) or plain text. Prefer `secret_env` (the name of another env var), so the secret is not repeated inside the JSON. |
 | `events` | Which events. Absent = every `decision.*` and `batch.decided` event; the [person events](#person-events) only go to destinations that list them. `decision.escalated` (removed with the v1 API) is accepted and ignored. |
-| `origins` | Only requests from these clients (env credentials, `AVAL_CLIENT_SECRET_<NAME>`), and only those of `AVAL_DEFAULT_OWNER`. Absent = all requests of **every person** on the instance. Person events are not filtered by it. |
+| `origins` | Only requests from these clients (env credentials, `AVAL_CLIENT_SECRET_<NAME>`), and only those of `AVAL_DEFAULT_OWNER`. Absent = all requests of **every person** on the instance, except with open sign-up (see [Open sign-up](#open-sign-up)). Person events are not filtered by it. |
 | `include_action` | Includes `authorization_details` (tool, input, content…) in the payload. Default `false`: the payload carries only the summary (`binding_message`). With open sign-up and no `origins`, that is other people's content. |
 
 ## Delivery
@@ -55,7 +55,7 @@ Body: `{"type": "<event>", "timestamp": "<ISO>", "data": {…}}`.
 | `decision.pending` | a request was opened | `{decision}` |
 | `batch.decided` | a decision was applied: a signed batch, a denial or a standing approval | `{batch_id, decided_via, items: [decision…]}` (only the origins the destination listens to) |
 | `decision.executed` | the requester (`POST /v2/requests/:id/result`, MCP `report_result`) or a resource server (`POST /rs/decisions/:id/result`) reported execution `ok` | `{decision}` with `result` |
-| `decision.failed` | the same, with execution `failed` | `{decision}` with `result` |
+| `decision.failed` | the same, with execution `failed` (the owner is also told by push, see below) | `{decision}` with `result` |
 | `decision.expired` | the deadline passed without a decision | `{decision}` |
 | `decision.cancelled` | the requester withdrew the request | `{decision}` |
 
@@ -77,6 +77,26 @@ Body: `{"type": "<event>", "timestamp": "<ISO>", "data": {…}}`.
 `decided_via`: `passkey`, `watch`, `device` (denied without signing) or `standing`. Requests decided
 through the removed v1 API may carry other values (e.g. `voice`). Removed with the v1 API: the
 `decision.escalated` event and the `urgency` and `risk` fields of `decision`.
+
+### Failures reach the owner without a webhook
+
+When an approved request's execution is reported `failed`, Aval itself pushes a notification (Web
+Push and APNs, not urgent) to the devices of the request's owner, and only theirs: title
+`Failed: <request title>`, body the reported `summary` (or "<requester> reported that the approved
+action failed."), opening the request in the PWA. With `AVAL_PUSH_SHOW_TITLE=0` it says only "An
+approved request failed to run.". The PWA marks the request as failed in the detail, in History and
+at the top of the inbox for a day. A `decision.failed` webhook is only needed for systems other
+than the person's own devices.
+
+### Open sign-up
+
+With `AVAL_OPEN_SIGNUP=true`, anyone at the issuer can become a person on the instance, so a
+destination **without `origins`** no longer receives every person's requests: it receives only
+those of `AVAL_DEFAULT_OWNER` (and requests that belong to nobody, from before ownership). Without
+a default owner it receives no request that belongs to a person. This applies to every
+`decision.*` and `batch.decided` event. Person events (`person.created`, `person.deleted`) are not
+affected: they carry only the subject and go only to destinations that list them. With sign-up
+closed, a destination without `origins` keeps receiving every person's requests.
 
 ## Person events
 

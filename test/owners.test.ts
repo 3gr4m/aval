@@ -68,7 +68,7 @@ async function world(cfg: Partial<AppConfig> = {}, extra: Partial<Deps> = {}) {
     signer: await receiptSigner({ ...(await exportJWK(privateKey)), kid: "t1" }, ORIGIN),
     policy: new Policy({ default_client: { per_hour: 1000, max_pending: 1000 }, resource_servers: { gw: { types: ["aval_action"] } } }),
     identity: { verify: async (t: string) => { if (!t.startsWith("id:")) throw new IdentityError("no"); return { subject: t.slice(3) } } },
-    push: { kick() {}, sendToDevice: async () => 0, allowedEndpoint: () => true },
+    push: { kick() {}, notifyFailed: async () => 0, sendToDevice: async () => 0, allowedEndpoint: () => true },
     pollMs: 20,
     ...extra,
   }
@@ -317,6 +317,81 @@ describe("ownership: notifications", () => {
     expect(JSON.stringify(toAlice)).not.toContain("Bob")
     // nudge: only the caller's own devices, only for their own request
     expect((await w.as(w.bob)("POST", `/api/decisions/${a1}/nudge`, {})).status).toBe(404)
+  })
+})
+
+describe("ownership: failed execution", () => {
+  /** A world whose app pushes failures through a real notifier (APNs recorded), under a path prefix. */
+  async function failWorld(showTitle = true) {
+    const sent: { token: string; payload: PushPayload; urgent: boolean }[] = []
+    const apns: ApnsSender = { send: async (token, _env, payload, urgent) => (sent.push({ token, payload, urgent }), { ok: true, status: 200, gone: false }), close() {} }
+    const holder: { n?: ReturnType<typeof createNotifier> } = {}
+    const pending: Promise<number>[] = []
+    const w = await world({}, {
+      push: {
+        kick() {},
+        sendToDevice: async () => 0,
+        notifyFailed: (row) => {
+          const p = holder.n!.notifyFailed(row)
+          pending.push(p)
+          return p
+        },
+        allowedEndpoint: () => true,
+      },
+    })
+    holder.n = createNotifier({ db: w.db, vapid: null, apns, emitter: { decision: async () => {}, batch: async () => {}, person: async () => {} }, deliverer: { deliverDue: async () => 0 }, cfg: { tz: "UTC", digestHours: [], showTitle }, basePath: "/a" })
+    const aliceTok = "a".repeat(64)
+    const bobTok = "b".repeat(64)
+    expect((await w.as(w.alice)("POST", "/api/push/apns", { token: aliceTok, env: "production" })).status).toBe(200)
+    expect((await w.as(w.bob)("POST", "/api/push/apns", { token: bobTok, env: "production" })).status).toBe(200)
+    const settle = () => Promise.all(pending.splice(0))
+    return { w, sent, aliceTok, bobTok, settle }
+  }
+
+  it("a failed result pushes to the owner's devices only; an ok result pushes nothing", async () => {
+    const { w, sent, aliceTok, bobTok, settle } = await failWorld()
+    const bobKey = await newKey(w, w.bob, "laptop")
+    const a1 = await open(w, SECRET, job("Alice deploy"))
+    const a2 = await open(w, SECRET, job("Alice restart"))
+    const b1 = await open(w, bobKey.secret, job("Bob deploy"))
+    expect((await approve(w, w.alice, [a1, a2])).status).toBe(200)
+    expect((await approve(w, w.bob, [b1])).status).toBe(200)
+
+    const ok = await w.as(SECRET)("POST", `/v2/requests/${a2}/result`, { status: "ok", summary: "restarted" })
+    expect(ok.status, JSON.stringify(ok.body)).toBe(200)
+    await settle()
+    expect(sent).toHaveLength(0)
+
+    const failed = await w.as(SECRET)("POST", `/v2/requests/${a1}/result`, { status: "failed", exit_code: 2, summary: "disk full" })
+    expect(failed.status, JSON.stringify(failed.body)).toBe(200)
+    await settle()
+    expect(sent).toHaveLength(1)
+    expect(sent[0]!.token).toBe(aliceTok)
+    expect(sent[0]!.urgent).toBe(false)
+    expect(sent[0]!.payload).toEqual({ title: "Failed: Alice deploy", body: "disk full", url: `/a/d/${a1}`, tag: `aval-failed-${a1}` })
+    expect(JSON.stringify(sent)).not.toContain(bobTok)
+
+    // bob's own failure reaches bob only, with a generic body when the agent sent no summary
+    expect((await w.as(bobKey.secret)("POST", `/v2/requests/${b1}/result`, { status: "failed" })).status).toBe(200)
+    await settle()
+    expect(sent).toHaveLength(2)
+    expect(sent[1]!.token).toBe(bobTok)
+    expect(sent[1]!.payload).toMatchObject({ title: "Failed: Bob deploy", body: "laptop reported that the approved action failed.", url: `/a/d/${b1}` })
+    expect(JSON.stringify(sent[1])).not.toContain("Alice")
+    const ev = await w.db.query<{ data: { sent: number; reason: string } }>("SELECT data FROM events WHERE decision_id = $1 AND kind = 'push'", [b1])
+    expect(ev.rows.map((r) => r.data)).toEqual([{ sent: 1, reason: "failed" }])
+  })
+
+  it("hides the title and the summary when push titles are off; skips rows without an owner", async () => {
+    const { w, sent, settle } = await failWorld(false)
+    const a1 = await open(w, SECRET, job("Alice deploy"))
+    expect((await approve(w, w.alice, [a1])).status).toBe(200)
+    expect((await w.as(SECRET)("POST", `/v2/requests/${a1}/result`, { status: "failed", summary: "secret detail" })).status).toBe(200)
+    await settle()
+    expect(sent).toHaveLength(1)
+    expect(sent[0]!.payload).toEqual({ title: "Aval", body: "An approved request failed to run.", url: `/a/d/${a1}`, tag: `aval-failed-${a1}` })
+    const notifier = createNotifier({ db: w.db, vapid: null, apns: null, emitter: { decision: async () => {}, batch: async () => {}, person: async () => {} }, deliverer: { deliverDue: async () => 0 } })
+    expect(await notifier.notifyFailed({ id: a1, client: "agent-one", owner_subject: null, binding_message: "x", result: { status: "failed", at: new Date().toISOString() } })).toBe(0)
   })
 })
 

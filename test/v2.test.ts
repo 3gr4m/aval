@@ -127,7 +127,7 @@ beforeAll(async () => {
     signer,
     policy: new Policy({ default_client: { per_hour: 1000, max_pending: 1000 }, resource_servers: { gw: { types: ["aval_action"], origins: ["agent-one"] } } }),
     identity: { verify: async (t: string) => { if (t !== "id-token-ok") throw new IdentityError("no"); return { subject: "approver-sub" } } },
-    push: { kick: () => {}, sendToDevice: async () => 0, allowedEndpoint: () => true },
+    push: { kick: () => {}, notifyFailed: async () => 0, sendToDevice: async () => 0, allowedEndpoint: () => true },
     pollMs: 50,
   }
   const cfg = { publicOrigin: ORIGIN, rpId: RP, internalHosts: [INT], clients: new Map([["agent-one", SECRET], ["agent-two", SECRET2], ["gw", "gateway-secret"]]), oidc: { issuer: "https://z", clientId: "c" }, defaultOwner: "approver-sub", vapidPublicKey: null, version: "test" }

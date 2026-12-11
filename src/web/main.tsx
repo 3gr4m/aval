@@ -5,7 +5,7 @@ import { startAuthentication, startRegistration } from "@simplewebauthn/browser"
 import { b64url } from "../core/b64"
 import { buildGranted, grantedHash } from "../core/aval"
 import type { DecisionView, Draft } from "../core/types"
-import { Card, decidedViaText, DetailView, onlyQuestions, relTime, type SignedFn } from "./cards"
+import { Card, decidedViaText, DetailView, onlyQuestions, relTime, ResultNote, type SignedFn } from "./cards"
 import { api, ApiError, Offline } from "./api"
 import { appPath, href } from "./base"
 import { finishLogin, startLogin } from "./oidc"
@@ -221,8 +221,24 @@ function Inbox(props: { decisions: DecisionView[]; drafts: Record<string, Draft>
     groups.set(key, [...(groups.get(key) ?? []), d])
   }
   const ready = open.filter((d) => drafts[d.id])
+  // Approved requests whose execution failed in the last day: shown above the inbox, so a failure
+  // reported while the person was away is seen on the next open.
+  const since = Date.now() - 86_400_000
+  const failed = decisions.filter((d) => d.result?.status === "failed" && Date.parse(d.result.at) >= since).sort((a, b) => b.result!.at.localeCompare(a.result!.at))
   return (
     <main>
+      {failed.length > 0 && (
+        <section>
+          <h2 class="group">Failed to run <span class="small">({failed.length})</span></h2>
+          {failed.map((d) => (
+            <a key={d.id} class="card failed" href={href(`/d/${d.id}`)} onClick={(e) => { e.preventDefault(); go(`/d/${d.id}`) }}>
+              <div class="row"><span class="id">{d.id}</span><span class="grow" /><span class="small">{d.origin.client}</span></div>
+              <div class="binding">{d.binding_message}</div>
+              <ResultNote r={d.result!} compact />
+            </a>
+          ))}
+        </section>
+      )}
       {open.length === 0 && <p class="pad empty">Nothing waiting for you.</p>}
       {[...groups].map(([title, list]) => (
         <section key={title}>
@@ -308,10 +324,11 @@ function History({ decisions }: { decisions: DecisionView[] }) {
     <main>
       {done.length === 0 && <p class="pad empty">No history yet.</p>}
       {done.map((d) => (
-        <a key={d.id} class="card done" href={href(`/d/${d.id}`)} onClick={(e) => { e.preventDefault(); go(`/d/${d.id}`) }}>
-          <div class="row"><span class="id">{d.id}</span><span class={`chip st-${d.state}`}>{DECISION_LABEL[d.state] ?? d.state}</span>{d.result && <span class={`chip ${d.result.status === "ok" ? "ok" : "deny"}`}>{d.result.status === "ok" ? "executed" : "failed"}</span>}<span class="grow" /><span class="small">{relTime(d.decided_at ?? d.expires_at)}</span></div>
+        <a key={d.id} class={`card done${d.result?.status === "failed" ? " failed" : ""}`} href={href(`/d/${d.id}`)} onClick={(e) => { e.preventDefault(); go(`/d/${d.id}`) }}>
+          <div class="row"><span class="id">{d.id}</span><span class={`chip st-${d.state}`}>{DECISION_LABEL[d.state] ?? d.state}</span>{d.result?.status === "ok" && <span class="chip ok">executed</span>}<span class="grow" /><span class="small">{relTime(d.decided_at ?? d.expires_at)}</span></div>
           <div class="binding">{d.binding_message}</div>
           {(d.decided_via === "watch" || d.decided_via === "standing") && <div class="small">{decidedViaText(d.decided_via)}</div>}
+          {d.result?.status === "failed" && <ResultNote r={d.result} compact />}
         </a>
       ))}
     </main>
