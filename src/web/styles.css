@@ -51,6 +51,10 @@ button.wide { width: 100%; }
 .toast { position: fixed; left: 12px; right: 12px; bottom: calc(env(safe-area-inset-bottom) + 76px); padding: 12px 14px; background: #2c3038; border-radius: 12px; box-shadow: 0 6px 24px rgba(0,0,0,.4); z-index: 10; }
 .hint { padding: 10px 12px; background: #172234; border-radius: 10px; font-size: .9rem; }
 .error { color: #ff8a82; }
+.chip.failed { background: #d9342b; color: #fff; font-weight: 600; }
+.result-failed { margin: 8px 0 0; padding: 8px 10px; border-left: 3px solid #d9342b; background: rgba(255,69,58,.10); border-radius: 6px; }
+.card.failed { opacity: 1; border-left-color: #d9342b; }
+.result-summary { margin-top: 4px; color: #ffb3ad; white-space: pre-wrap; overflow-wrap: anywhere; }
 .empty { color: var(--dim); text-align: center; margin-top: 40px; }
 .steps li { margin: 12px 0; }
 /* cards by type */

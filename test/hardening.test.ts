@@ -90,7 +90,7 @@ beforeAll(async () => {
         return { subject: t.slice(3) }
       },
     },
-    push: { kick: () => {}, sendToDevice: async () => 0, allowedEndpoint: () => true },
+    push: { kick: () => {}, notifyFailed: async () => 0, sendToDevice: async () => 0, allowedEndpoint: () => true },
     pollMs: 30,
   }
 })

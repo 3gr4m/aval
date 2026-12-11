@@ -51,7 +51,7 @@ local setup see [examples/docker-compose.yml](../examples/docker-compose.yml).
 | `AVAL_MAX_KEYS_PER_PERSON` | `20` | Live agent keys one person may hold (Settings → Agent keys). Over it: `429 slow_down`. |
 | `AVAL_RETENTION_DAYS` | — (keep forever) | Days finished requests are kept. See [Retention](#retention). |
 | `AVAL_PAGES_DIR` | — | Directory with the operator's `terms.md` and `privacy.md` (either or both). See [Terms and Privacy pages](#terms-and-privacy-pages). |
-| `AVAL_PUSH_SHOW_TITLE` | `1` | `0` sends push notifications without request titles or requester names ("N decisions are waiting for you."; the nudge says "Open to decide."). APNs payloads reach Apple in clear; Web Push is end-to-end encrypted either way. |
+| `AVAL_PUSH_SHOW_TITLE` | `1` | `0` sends push notifications without request titles or requester names ("N decisions are waiting for you."; the nudge says "Open to decide."; a failed execution says "An approved request failed to run.", without the agent's summary). APNs payloads reach Apple in clear; Web Push is end-to-end encrypted either way. |
 
 Every response carries `Content-Security-Policy` (`default-src 'self'`, scripts from the instance
 only, no framing: `frame-ancestors 'none'`), `X-Content-Type-Options: nosniff`,
@@ -79,7 +79,9 @@ on the device. The signing passkey (or an enrolled watch key) is only needed to 
    credential's owner; standing approvals, callbacks, webhook deliveries and receipts (`owner` claim)
    follow the request.
 2. A device only sees and acts on its person's requests, devices, standing approvals, agent keys and
-   watch enrollments; pushes go to the owner's devices only, with their own digest.
+   watch enrollments; pushes go to the owner's devices only, with their own digest. When an
+   approved request's execution is reported `failed`, its owner gets a push too (their devices
+   only; see [webhooks.md](webhooks.md#failures-reach-the-owner-without-a-webhook)).
 3. Agent credentials: `AVAL_CLIENT_SECRET_<NAME>` belong to `AVAL_DEFAULT_OWNER`. People create
    their own in the PWA (Settings → Agent keys, `GET/POST /api/agent-keys`,
    `POST /api/agent-keys/:id/revoke`, which also ends the key's standing approvals): an `avk_…` secret shown once, stored as its sha256, at most 20
@@ -131,10 +133,12 @@ passkey logins and agent keys stop at once (`403 subject_not_allowed`) and they 
 again. Disabling the account at the identity provider is not enough on its own, because passkey
 login never asks the provider.
 
-**Your webhooks see everyone.** A destination without `origins` receives every person's requests
-(titles, comments, results), and with `include_action` their content too. Give `origins` to
-destinations meant for your own env credentials, and say in your privacy page what your receivers
-keep ([webhooks.md](webhooks.md)).
+**Your webhooks do not see everyone.** With open sign-up, a webhook destination without `origins`
+receives only the requests of `AVAL_DEFAULT_OWNER` (and unowned ones from before ownership);
+without a default owner, none that belong to a person. Other people are told about their own
+requests by push, including failed executions ([webhooks.md](webhooks.md#open-sign-up)). Give
+`origins` to destinations meant for your own env credentials, and say in your privacy page what
+your receivers keep.
 
 ### Checklist before opening sign-up
 
@@ -150,7 +154,8 @@ keep ([webhooks.md](webhooks.md)).
    `/api/watch/enroll/*`, `/v2/*` and `/mcp` (Aval's own limits are in memory, per process, so they
    multiply with replicas). Keep `/rs/*` hosts internal.
 4. Webhooks: `origins` on destinations meant for your env credentials, no `include_action` where
-   strangers' content would land.
+   strangers' content would land (destinations without `origins` already receive only the default
+   owner's requests).
 5. Pages: `AVAL_PAGES_DIR` with Terms and a Privacy Policy that names your webhook receivers, the
    retention period, the 2-day address hashes of the sign-up limits and what account deletion
    removes.

@@ -17,7 +17,7 @@ const cfg = loadConfig()
 const base = basePathOf(cfg.publicOrigin)
 const db = pgDb(cfg.databaseUrl)
 await migrate(db, { defaultOwner: cfg.defaultOwner })
-const emitter = createEmitter(cfg.webhooks, cfg.publicOrigin, { defaultOwner: cfg.defaultOwner })
+const emitter = createEmitter(cfg.webhooks, cfg.publicOrigin, { defaultOwner: cfg.defaultOwner, openSignup: cfg.oidc.openSignup })
 const signer = await receiptSigner(cfg.receiptKeyJwk, cfg.publicOrigin)
 const hooks = createDeliverer({ db, hooks: cfg.webhooks })
 const callbacks = createCallbackDeliverer({ db, receipts: createReceipts(db, signer), allowPrivate: cfg.callbackAllowPrivate, publicOrigin: cfg.publicOrigin })
@@ -75,6 +75,7 @@ const app = createApp({
 const root = base ? new Hono().route(base, app) : app
 
 console.log(`owners: env credentials → ${cfg.defaultOwner ?? "(none)"}; ${cfg.oidc.openSignup ? "open signup" : `allowed subjects: ${cfg.oidc.allowedSubjects.length}`}; blocked subjects: ${cfg.oidc.blockedSubjects.length}; agent routes ${cfg.agentRoutes}`)
+if (cfg.oidc.openSignup) for (const h of cfg.webhooks) if (!h.origins) console.log(`webhooks: ${h.id} has no origins; with open sign-up it only receives ${cfg.defaultOwner ? "the default owner's" : "unowned"} requests`)
 const limits = [["max people", cfg.maxPeople], ["new people/day", cfg.newPeoplePerDay], ["new people/address/day", cfg.newPeoplePerIpPerDay], ["requests/person/hour", cfg.personRequestsPerHour], ["retention days", cfg.retentionDays]].filter(([, v]) => v)
 if (limits.length) console.log(`limits: ${limits.map(([k, v]) => `${k} ${v}`).join("; ")}`)
 console.log(`webhooks: ${cfg.webhooks.map((h) => `${h.id} (${h.events.join(",")})`).join("; ") || "none"}`)

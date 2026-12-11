@@ -73,7 +73,7 @@ async function world(cfg: Partial<AppConfig> = {}, extra: Partial<Deps> = {}) {
     signer: await receiptSigner({ ...(await exportJWK(privateKey)), kid: "t1" }, ORIGIN),
     policy: new Policy({ default_client: { per_hour: 1000, max_pending: 1000 } }),
     identity: { verify: async (t: string) => { if (!t.startsWith("id:")) throw new IdentityError("no"); return { subject: t.slice(3) } } },
-    push: { kick() {}, sendToDevice: async () => 0, allowedEndpoint: () => true },
+    push: { kick() {}, notifyFailed: async () => 0, sendToDevice: async () => 0, allowedEndpoint: () => true },
     pollMs: 20,
     ...extra,
   }

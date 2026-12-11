@@ -119,10 +119,19 @@ export interface Emitter {
 /**
  * `defaultOwner` (AVAL_DEFAULT_OWNER): a destination with `origins` names env credentials, so it only
  * receives requests of that owner (a person's key can never pass for one of those names).
+ *
+ * `openSignup` (AVAL_OPEN_SIGNUP): anyone from the issuer can become a person here, so a destination
+ * WITHOUT `origins` (an instance-wide one) no longer receives every person's requests: only those of
+ * the default owner and those without an owner. Without a default owner it receives nothing that
+ * belongs to a person. Each person is told about their own requests by push instead.
  */
-export function createEmitter(hooks: WebhookConfig[], publicOrigin: string, opts: { defaultOwner?: string | null } = {}): Emitter {
+export function createEmitter(hooks: WebhookConfig[], publicOrigin: string, opts: { defaultOwner?: string | null; openSignup?: boolean } = {}): Emitter {
+  const ownerOk = (owner: string | null | undefined) => !owner || (!!opts.defaultOwner && owner === opts.defaultOwner)
   const wants = (h: WebhookConfig, type: WebhookEvent, row: Pick<DecisionRow, "client" | "owner_subject">) =>
-    h.events.includes(type) && (!h.origins || (h.origins.includes(row.client) && (!opts.defaultOwner || row.owner_subject === opts.defaultOwner)))
+    h.events.includes(type) &&
+    (h.origins
+      ? h.origins.includes(row.client) && (!opts.defaultOwner || row.owner_subject === opts.defaultOwner)
+      : !opts.openSignup || ownerOk(row.owner_subject))
   async function enqueue(q: Db["query"], h: WebhookConfig, type: WebhookEvent, decisionId: string | null, owner: string | null | undefined, data: unknown) {
     const id = `msg_${randomToken(18)}`
     const body = JSON.stringify({ type, timestamp: new Date().toISOString(), data })

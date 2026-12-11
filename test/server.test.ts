@@ -122,7 +122,7 @@ beforeAll(async () => {
     cfg: { publicOrigin: ORIGIN, rpId: RP, internalHosts: [INT], clients: new Map([["agent-one", SECRET], ["devbox", "other"], ["gateway", "gateway-secret"]]), oidc: { issuer: "https://z", clientId: "c" }, defaultOwner: "approver-sub", vapidPublicKey: null, apns: true, appleAppIds: ["TEAM123.com.example.aval", "TEAM123.com.example.aval.watch"], version: "test" },
     signer,
     identity: { verify: async (t) => { if (t !== "id-token-ok") throw new IdentityError("no"); return { subject: "approver-sub" } } },
-    push: { kick: () => void kicks.push(Date.now()), sendToDevice: async () => 0, allowedEndpoint: () => true },
+    push: { kick: () => void kicks.push(Date.now()), notifyFailed: async () => 0, sendToDevice: async () => 0, allowedEndpoint: () => true },
     pollMs: 50,
   })
 })

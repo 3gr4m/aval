@@ -68,7 +68,7 @@ async function instance(base: string): Promise<Instance> {
     cfg: { publicOrigin, rpId: RP, internalHosts: [INT], clients: new Map([["agent-one", SECRET]]), defaultOwner: "approver", oidc: { issuer: "https://idp.test", clientId: "c" }, vapidPublicKey: null, appleAppIds: ["TEAM.app"], version: "test" },
     signer: await receiptSigner({ ...(await exportJWK(privateKey)), kid: `k${base}` }, publicOrigin),
     identity: { verify: async (t: string) => { if (t !== "id-token-ok") throw new IdentityError("no"); return { subject: "approver" } } },
-    push: { kick: () => {}, sendToDevice: async (_id, p) => { pushes.push(p); return 1 }, allowedEndpoint: () => true },
+    push: { kick: () => {}, notifyFailed: async () => 0, sendToDevice: async (_id, p) => { pushes.push(p); return 1 }, allowedEndpoint: () => true },
     policy: new Policy({ default_client: { per_hour: 1000, max_pending: 1000 } }),
     pollMs: 50,
     webDir,
@@ -167,7 +167,7 @@ describe("base path helpers", () => {
       cfg: { publicOrigin: HOST, rpId: RP, internalHosts: [INT], clients: new Map(), oidc: { issuer: "https://idp.test", clientId: "c" }, vapidPublicKey: null, appleAppIds: ["TEAM.app"], version: "test" },
       signer: await receiptSigner({ ...(await exportJWK(privateKey)), kid: "root" }, HOST),
       identity: { verify: async () => ({ subject: "x" }) },
-      push: { kick: () => {}, sendToDevice: async () => 0, allowedEndpoint: () => true },
+      push: { kick: () => {}, notifyFailed: async () => 0, sendToDevice: async () => 0, allowedEndpoint: () => true },
       webDir,
     })
     for (const path of ["/", "/d/A-1", "/settings"]) {

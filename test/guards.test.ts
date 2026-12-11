@@ -71,7 +71,7 @@ async function world(cfg: Partial<AppConfig> = {}, extra: Partial<Deps> = {}) {
     signer: await receiptSigner({ ...(await exportJWK(privateKey)), kid: "t1" }, ORIGIN),
     policy: new Policy({ default_client: { per_hour: 1000, max_pending: 1000 } }),
     identity: { verify: async (t: string) => { if (!t.startsWith("id:")) throw new IdentityError("no"); return { subject: t.slice(3) } } },
-    push: { kick() {}, sendToDevice: async () => 0, allowedEndpoint: () => true },
+    push: { kick() {}, notifyFailed: async () => 0, sendToDevice: async () => 0, allowedEndpoint: () => true },
     pollMs: 20,
     ...extra,
   }
@@ -160,7 +160,7 @@ describe("blocked subjects (AVAL_BLOCKED_SUBJECTS)", () => {
       signer: await receiptSigner({ ...(await exportJWK(privateKey)), kid: "t2" }, ORIGIN),
       policy: new Policy({ default_client: { per_hour: 1000, max_pending: 1000 } }),
       identity: { verify: async (t: string) => ({ subject: t.slice(3) }) },
-      push: { kick() {}, sendToDevice: async () => 0, allowedEndpoint: () => true },
+      push: { kick() {}, notifyFailed: async () => 0, sendToDevice: async () => 0, allowedEndpoint: () => true },
       cfg: { publicOrigin: ORIGIN, rpId: RP, internalHosts: [INT], clients: new Map([["agent-one", SECRET]]), defaultOwner: "alice", openSignup: true, blockedSubjects: ["bob"], oidc: { issuer: "https://z", clientId: "c" }, vapidPublicKey: null, version: "test", agentRoutes: "public" },
     })
     expect((await enrollOptions(app, "bob")).status).toBe(403)
@@ -466,7 +466,7 @@ describe("smaller hardening", () => {
       signer: await receiptSigner({ ...(await exportJWK(privateKey)), kid: "t2" }, ORIGIN),
       policy: new Policy({ default_client: { per_hour: 1000, max_pending: 1000 }, resource_servers: { gateway: { types: ["aval_action"], origins: ["coordinator"] } } }),
       identity: { verify: async (t: string) => ({ subject: t.slice(3) }) },
-      push: { kick() {}, sendToDevice: async () => 0, allowedEndpoint: () => true },
+      push: { kick() {}, notifyFailed: async () => 0, sendToDevice: async () => 0, allowedEndpoint: () => true },
       cfg: { publicOrigin: ORIGIN, rpId: RP, internalHosts: [INT], clients: new Map(), defaultOwner: "alice", openSignup: true, oidc: { issuer: "https://z", clientId: "c" }, vapidPublicKey: null, version: "test", agentRoutes: "public" },
     })
     expect((await call(app, "POST", "/v2/requests", { token: key.secret, body: job() })).status).toBe(401)
@@ -483,6 +483,36 @@ describe("smaller hardening", () => {
     const bodies = (await w.db.query<{ body: string }>("SELECT body FROM webhook_deliveries")).rows.map((r) => r.body)
     expect(bodies.some((b) => b.includes("Alice job"))).toBe(true)
     expect(bodies.some((b) => b.includes("Bob job"))).toBe(false)
+  })
+
+  it("open sign-up: a destination without origins only receives the default owner's requests", async () => {
+    const hooks = parseWebhooks(JSON.stringify([{ id: "all", url: "https://hook.test/all", secret: "s" }]))
+    const w = await world({}, { emitter: createEmitter(hooks, ORIGIN, { defaultOwner: "alice", openSignup: true }) })
+    const bob = await enroll(w.app, "bob")
+    const key = await newKey(w, bob, "laptop")
+    await call(w.app, "POST", "/v2/requests", { token: key.secret, body: job("Bob job") })
+    await call(w.app, "POST", "/v2/requests", { token: SECRET, body: job("Alice job") })
+    const rows = (await w.db.query<{ body: string; owner_subject: string | null }>("SELECT body, owner_subject FROM webhook_deliveries")).rows
+    expect(rows.some((r) => r.body.includes("Alice job"))).toBe(true)
+    expect(rows.some((r) => r.body.includes("Bob job"))).toBe(false)
+    expect(rows.every((r) => r.owner_subject === "alice")).toBe(true)
+  })
+
+  it("open sign-up without a default owner: a destination without origins receives nothing owned by a person", async () => {
+    const hooks = parseWebhooks(JSON.stringify([{ id: "all", url: "https://hook.test/all", secret: "s", events: ["decision.failed", "decision.pending"] }]))
+    const emitter = createEmitter(hooks, ORIGIN, { openSignup: true })
+    const sql: unknown[][] = []
+    const q = (async (_text: string, params?: unknown[]) => (sql.push(params ?? []), { rows: [] })) as never
+    const row = (owner: string | null) => ({ id: "D-1", client: "agent-one", owner_subject: owner, state: "approved", binding_message: "x", origin: {}, created_at: new Date(), expires_at: new Date() }) as never
+    await emitter.decision(q, "decision.failed", row("alice"))
+    await emitter.decision(q, "decision.failed", row("bob"))
+    expect(sql).toHaveLength(0)
+    await emitter.decision(q, "decision.failed", row(null)) // not a person's (legacy, unowned)
+    expect(sql).toHaveLength(1)
+    // without open sign-up the same destination receives every request (closed instance, the operator's choice)
+    const closed = createEmitter(hooks, ORIGIN, {})
+    await closed.decision(q, "decision.failed", row("bob"))
+    expect(sql).toHaveLength(2)
   })
 
   it("agent keys record their last use at most once a minute", async () => {

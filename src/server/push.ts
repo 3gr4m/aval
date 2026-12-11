@@ -24,6 +24,12 @@ export interface PushSender {
   /** Asks for a notification round right away (new request). */
   kick(): void
   sendToDevice(deviceId: string, payload: PushPayload): Promise<number>
+  /**
+   * Tells the owner of an approved request that the agent reported it FAILED to execute: Web Push and
+   * APNs to that person's devices only (never other people's, never an instance destination). Not
+   * urgent. Rows without an owner (legacy) notify nobody.
+   */
+  notifyFailed(row: Pick<DecisionRow, "id" | "client" | "owner_subject" | "binding_message" | "result">): Promise<number>
   allowedEndpoint(endpoint: string): boolean
 }
 
@@ -90,6 +96,14 @@ export function pushDue(unnotified: Omit<OpenRow, "owner_subject">[], now: Date,
   return cfg.digestHours.includes(hour) || unnotified.some((r) => now.getTime() - r.created_at.getTime() >= 12 * 3600_000)
 }
 
+/** Push for an approved request whose execution failed. Same shape as the new-request push. */
+export function failedPayload(row: Pick<DecisionRow, "id" | "client" | "binding_message" | "result">, basePath = "", showTitle = true): PushPayload {
+  const url = `${basePath}/d/${row.id}`
+  const tag = `aval-failed-${row.id}`
+  if (!showTitle) return { title: "Aval", body: "An approved request failed to run.", url, tag }
+  return { title: `Failed: ${row.binding_message}`, body: row.result?.summary || `${row.client} reported that the approved action failed.`, url, tag }
+}
+
 export function summarize(rows: Pick<OpenRow, "client" | "binding_message">[], showTitle = true): { title: string; body: string } {
   if (!showTitle) return { title: "Aval", body: rows.length === 1 ? "1 decision is waiting for you." : `${rows.length} decisions are waiting for you.` }
   if (rows.length === 1) return { title: "Aval · 1 decision", body: rows[0]!.binding_message }
@@ -149,7 +163,7 @@ export function createNotifier(opts: {
   async function send(sub: { endpoint: string; keys: { p256dh: string; auth: string } }, payload: PushPayload, urgent: boolean): Promise<boolean> {
     if (!vapid && !opts.webPush) return false
     try {
-      await webPush(sub, JSON.stringify(payload), { TTL: 86_400, urgency: urgent ? "high" : "normal", topic: "aval-inbox", timeout: PUSH_TIMEOUT_MS })
+      await webPush(sub, JSON.stringify(payload), { TTL: 86_400, urgency: urgent ? "high" : "normal", topic: payload.tag === "aval-inbox" ? "aval-inbox" : undefined, timeout: PUSH_TIMEOUT_MS })
       await db.query("UPDATE push_subscriptions SET last_ok_at = now(), failures = 0 WHERE endpoint = $1", [sub.endpoint])
       return true
     } catch (err) {
@@ -262,6 +276,12 @@ export function createNotifier(opts: {
       }, 2000)
     },
     sendToDevice: (deviceId, payload) => sendAll(payload, false, { deviceId }),
+    async notifyFailed(row) {
+      if (!row.owner_subject || row.result?.status !== "failed") return 0
+      const sent = await sendAll(failedPayload(row, opts.basePath ?? "", cfg.showTitle ?? true), false, { subject: row.owner_subject })
+      await logEvent(db.query, row.id, "push", { sent, reason: "failed" })
+      return sent
+    },
     allowedEndpoint: allowedPushEndpoint,
     tick,
     round: safeTick,
