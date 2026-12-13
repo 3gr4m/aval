@@ -194,6 +194,10 @@ export interface DecisionView {
   granted?: Granted | null
   decided_via?: DecidedVia | null
   result?: ExecutionResult | null
+  /** Failed result only: when the owner dismissed it from the inbox (null: not dismissed). */
+  failure_dismissed_at?: string | null
+  /** Failed result only: when the owner asked the agent to retry, while no newer result exists (null: none pending). */
+  retry_requested_at?: string | null
   /** v2 requests only: the request kind (display hint; history rows from v1 have no kind). */
   kind?: V2Kind
 }

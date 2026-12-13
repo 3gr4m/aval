@@ -29,10 +29,10 @@ receipt carries the owner in an `owner` claim (equal to `sub`, the approver who 
 | Route | What |
 |---|---|
 | `POST /v2/requests` | open a request; holds up to `wait` seconds for the decision (or returns at once with `callback`) |
-| `GET /v2/requests?state=&session=&ref=&executed=&limit=` | list your own requests, newest first. `state`: `open`, `final` or a state (comma-separated); `session` = `origin.session`; `ref` = `system:id`; `executed`: `true`/`false`; `limit` ≤ 200 (default 50) |
+| `GET /v2/requests?state=&session=&ref=&executed=&retry_requested=&limit=` | list your own requests, newest first. `state`: `open`, `final` or a state (comma-separated); `session` = `origin.session`; `ref` = `system:id`; `executed`: `true`/`false`; `retry_requested`: `true` (the approver asked you to retry a failed execution and you have not reported since) or `false`; `limit` ≤ 200 (default 50) |
 | `GET /v2/requests/:id?wait=N` | read the request; with `wait` (0 to 55 s, default 0) holds until it is final |
 | `POST /v2/requests/:id/cancel` | cancel an open request (final state `cancelled`) |
-| `POST /v2/requests/:id/result` | report the execution: `{ "status": "ok" \| "failed", "exit_code"?, "summary"? }` |
+| `POST /v2/requests/:id/result` | report the execution: `{ "status": "ok" \| "failed", "exit_code"?, "summary"? }`; again after a retry (see [Retry after a failure](#retry-after-a-failure)) |
 | `GET /.well-known/aval-jwks.json` | public key of the receipts |
 
 A requester only sees its own v2 requests (404 otherwise).
@@ -314,7 +314,8 @@ The same object in the sync response, the poll response and the callback body:
   "comment": "",
   "receipt": "<JWS>",
   "created_at": "…", "expires_at": "…", "decided_at": "…",
-  "execution": null
+  "execution": null,
+  "retry_requested_at": null
 }
 ```
 
@@ -328,8 +329,37 @@ The same object in the sync response, the poll response and the callback body:
    ones), `decision` (`questions`,
    `answers` aligned with them: a string, or a list for multiple choice), `batch` (`actions`).
 4. `receipt` only when `approved`. Denied, answered, expired and cancelled have none.
-5. `execution`: what `POST …/result` reported.
-6. `standing` (only when `decided_via` is `standing`): `{ id, use, of, expires_at, decision_id }`.
+5. `execution`: what `POST …/result` reported (the latest report).
+6. `retry_requested_at`: when the approver asked you to retry a failed execution, while you have
+   not reported a newer result; `null` otherwise. See [Retry after a failure](#retry-after-a-failure).
+7. `standing` (only when `decided_via` is `standing`): `{ id, use, of, expires_at, decision_id }`.
+
+## Retry after a failure
+
+When you report `status: "failed"`, the approver is told (push, and the request stays at the top of
+their inbox for a day). From there they can **dismiss** it (it leaves their inbox; nothing is sent to
+you) or **ask you to retry**. Aval never executes anything: a retry request is only a signal to you.
+
+1. **Signal.** `retry_requested_at` is set on the request (in `GET /v2/requests/:id`, in the list,
+   and in the MCP tools), `GET /v2/requests?retry_requested=true` lists the requests waiting for
+   you, a request with a `callback` gets a [`retry_requested` callback](#callbacks), and instance
+   webhooks get [`decision.retry_requested`](webhooks.md#events).
+2. **Only after a failure.** The approver can ask only on an approved request whose latest result is
+   `failed`, and only once until you report again (one pending retry request at a time).
+3. **Same approval.** A retry re-executes under the **original approval and receipt**: Aval does not
+   ask the approver again or issue a new receipt. It is your responsibility to decide whether running
+   the same approved action again is still right (side effects of the failed attempt, time passed,
+   the receipt's own expiry, a resource server that already consumed it). If not, open a new request
+   instead, and report the old one as failed with a summary saying so.
+4. **New result.** Report the new outcome with `POST /v2/requests/:id/result` (or MCP
+   `report_result`) as before: it replaces the previous result and clears `retry_requested_at`. A new
+   `failed` pushes the approver again and the request is back at the top of their inbox (from where
+   they may ask for another retry); `ok` takes it out.
+
+Approver side (PWA, app; device token, owner only, no passkey signature since nothing new is
+approved; a watch token cannot): `POST /api/decisions/:id/dismiss` and `POST /api/decisions/:id/retry`
+answer `{ decision }` with `failure_dismissed_at` / `retry_requested_at`; `409 not_failed` when the
+latest result is not a failure, `409 retry_pending` when a retry request is already waiting.
 
 ## Receipts
 
@@ -404,6 +434,19 @@ Any 2xx is success; any other status (including a redirect, which is never follo
 after 30 s, 2 min, 10 min, 1 h, 3 h, 6 h and 12 h, then given up. A destination that never answers
 (timeout, connection refused, no DNS) is given up after 3 attempts. The body is fixed on the first
 attempt, so retries send the same bytes (and the same receipt).
+
+After the final state, the same URL may receive **signals**, signed the same way with the same
+secret, with the same retries and SSRF guard. A signal body is the result object (as it is when the
+signal is first sent) plus an `event` field; the final-state callback has no `event`. Each signal
+has its own `webhook-id`.
+
+| `event` | When |
+|---|---|
+| `retry_requested` | the approver asked you to retry a failed execution ([Retry after a failure](#retry-after-a-failure)); `retry_requested_at` is set and `execution` is the failed report |
+
+```json
+{ "event": "retry_requested", "id": "D-12", "state": "approved", "receipt": "<JWS>", "execution": { "status": "failed", "summary": "…", "at": "…" }, "retry_requested_at": "…", "…": "…" }
+```
 
 SSRF guard: by default only `https` URLs whose host resolves to public addresses (no loopback,
 private, link-local, CGNAT, reserved or multicast ranges, no credentials in the URL), checked when

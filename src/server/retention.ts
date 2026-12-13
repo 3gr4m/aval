@@ -52,6 +52,7 @@ export async function purgeRetention(db: Db, days: number, opts: { batchSize?: n
         await q("DELETE FROM grant_uses WHERE jti IN (SELECT jti FROM grants WHERE decision_id = ANY($1))", [ids])
         await q("DELETE FROM grants WHERE decision_id = ANY($1)", [ids])
         await q("DELETE FROM callback_deliveries WHERE decision_id = ANY($1)", [ids])
+        await q("DELETE FROM callback_signals WHERE decision_id = ANY($1)", [ids])
         await q("DELETE FROM webhook_deliveries WHERE decision_id = ANY($1)", [ids])
         await q("DELETE FROM events WHERE decision_id = ANY($1)", [ids])
         await q("DELETE FROM decisions WHERE id = ANY($1)", [ids])

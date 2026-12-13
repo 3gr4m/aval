@@ -50,10 +50,10 @@ per credential.
 |---|---|---|
 | `request_approval` | approve an exact action before doing it: kinds `action`, `action_with_content`, `batch` | `POST /v2/requests` |
 | `ask_question` | ask questions (kind `decision`): single or multiple choice, optional free answer | `POST /v2/requests` with `kind: "decision"` |
-| `get_request` | read a request and wait for its decision (`id`, `wait`) | `GET /v2/requests/:id?wait=N` |
-| `list_requests` | list your own requests, newest first (`state`, `session`, `ref`, `executed`, `limit`): resume after a restart, find approved actions not yet reported | `GET /v2/requests?…` ([routes](api-v2.md#routes)) |
+| `get_request` | read a request and wait for its decision (`id`, `wait`); shows `retry_requested_at` when the approver asked for a retry | `GET /v2/requests/:id?wait=N` |
+| `list_requests` | list your own requests, newest first (`state`, `session`, `ref`, `executed`, `retry_requested`, `limit`): resume after a restart, find approved actions not yet reported and failed ones the approver asked you to retry | `GET /v2/requests?…` ([routes](api-v2.md#routes)) |
 | `cancel_request` | cancel a pending request (`id`) | `POST /v2/requests/:id/cancel` |
-| `report_result` | report the execution (`id`, `status: ok \| failed`, `exit_code?`, `summary?`) | `POST /v2/requests/:id/result` |
+| `report_result` | report the execution (`id`, `status: ok \| failed`, `exit_code?`, `summary?`), again after a retry | `POST /v2/requests/:id/result` |
 
 The input of `request_approval` and `ask_question` is the body of `POST /v2/requests` for those
 kinds ([fields](api-v2.md#request)): `title`, `context`, `action`, `content`, `display`, `actions`,
@@ -83,6 +83,10 @@ The server `instructions` and the tool descriptions teach the agent how to use A
 7. `standing` for repeated identical actions, `batch` for several known actions, `notify: "later"`
    for anything not urgent.
 8. Report the execution with `report_result`.
+9. After a failure the approver may ask for a retry (`retry_requested_at`, summary `approved, RETRY
+   REQUESTED: …`). A retry re-executes under the original approval and receipt: the agent runs the
+   same action again only if that is still right, otherwise it opens a new request; either way it
+   reports with `report_result` ([Retry after a failure](api-v2.md#retry-after-a-failure)).
 
 ## Waiting for the decision
 

@@ -21,7 +21,7 @@ import type { Policy } from "./policy.js"
 import type { PushSender } from "./push.js"
 import { receiptClaims, REDEEM_WINDOW_S, type Receipts, type ReceiptSigner } from "./receipts.js"
 import { logEvent, randomToken, readBody, sleep } from "./util.js"
-import { audienceOf, NEUTRAL_RISK, type DecisionRow } from "./views.js"
+import { audienceOf, NEUTRAL_RISK, pendingRetry, type DecisionRow } from "./views.js"
 import type { Emitter } from "./webhooks.js"
 
 export const V2_KINDS: readonly V2Kind[] = ["action", "action_with_content", "decision", "batch"]
@@ -446,6 +446,8 @@ export async function v2Result(row: DecisionRow, receipts: Receipts, publicOrigi
   out.expires_at = row.expires_at.toISOString()
   out.decided_at = row.decided_at ? row.decided_at.toISOString() : null
   out.execution = row.result ?? null
+  // The approver asked to try a failed execution again (null once a newer result is reported).
+  out.retry_requested_at = pendingRetry(row)
   return out
 }
 
@@ -486,6 +488,8 @@ export interface V2ListFilters {
   /** `system:id` of one of the request's refs */
   ref?: string
   executed?: boolean
+  /** true: the approver asked to retry and no newer result was reported yet; false: the others. */
+  retry_requested?: boolean
   /** 1 to 200 (default 50) */
   limit?: number
 }
@@ -557,8 +561,8 @@ export function mountV2(app: Hono<any>, ctx: V2Context): V2Service {
   })
   app.get("/v2/requests", async (c) => {
     const q = c.req.query()
-    const executed = q.executed === "true" ? true : q.executed === "false" ? false : undefined
-    return respond(c, await service.list(who(c), { state: q.state, session: q.session, ref: q.ref, executed, limit: q.limit === undefined ? undefined : Number(q.limit) }))
+    const bool = (v: string | undefined) => (v === "true" ? true : v === "false" ? false : undefined)
+    return respond(c, await service.list(who(c), { state: q.state, session: q.session, ref: q.ref, executed: bool(q.executed), retry_requested: bool(q.retry_requested), limit: q.limit === undefined ? undefined : Number(q.limit) }))
   })
   app.get("/v2/requests/:id", async (c) => {
     const w = Number(c.req.query("wait") ?? 0)
@@ -796,6 +800,9 @@ export function createV2Service(ctx: V2Context): V2Service {
     }
     if (f.executed === false) where.push("result IS NULL")
     else if (f.executed === true) where.push("result IS NOT NULL")
+    const retryPending = "(retry_requested_at IS NOT NULL AND executed_at IS NOT NULL AND retry_requested_at > executed_at)"
+    if (f.retry_requested === true) where.push(retryPending)
+    else if (f.retry_requested === false) where.push(`NOT ${retryPending}`)
     const limit = Math.min(Math.max(Number(f.limit ?? 50) || 50, 1), 200)
     const rows = await db.query<DecisionRow>(`SELECT * FROM decisions WHERE ${where.join(" AND ")} ORDER BY created_at DESC LIMIT ${limit}`, args)
     const out = []

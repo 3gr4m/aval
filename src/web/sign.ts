@@ -5,7 +5,7 @@ import { startAuthentication } from "@simplewebauthn/browser"
 import { batchChallengeB64, buildGranted, grantedHash, requestHash } from "../core/aval"
 import type { BatchItem, DecisionView, Draft, Granted } from "../core/types"
 import { api, ApiError, Offline } from "./api"
-import { delDraft, delOutbox, kv, outbox, putOutbox, type OutboxBatch } from "./store"
+import { delDraft, delOutbox, kv, outbox, putOutbox, saveDecisions, type OutboxBatch } from "./store"
 
 /** Everything signing needs, computed BEFORE the tap (on iOS, Face ID must be called directly from the gesture). */
 export interface Prepared {
@@ -71,6 +71,42 @@ export async function queueDenials(entries: { view: DecisionView; comment?: stri
   for (const e of entries) await delDraft(e.view.id)
 }
 
+/** A follow-up on a failed execution: dismiss it from the inbox, or ask the agent to retry. */
+export type FollowUpAction = "dismiss" | "retry"
+interface FollowUp {
+  id: string
+  action: FollowUpAction
+  at: string
+}
+
+/**
+ * Dismissing or asking for a retry does not sign (it approves nothing new). Shown at once on this
+ * device (also offline) and kept until it is sent with the outbox.
+ */
+export async function queueFollowUp(view: DecisionView, action: FollowUpAction): Promise<void> {
+  const at = new Date().toISOString()
+  const list = (await kv.get<FollowUp[]>("followups")) ?? []
+  if (!list.some((f) => f.id === view.id && f.action === action)) await kv.set("followups", [...list, { id: view.id, action, at }])
+  await saveDecisions([{ ...view, ...(action === "dismiss" ? { failure_dismissed_at: at } : { retry_requested_at: at }) }])
+}
+
+/** Sends the queued follow-ups. A refused one (e.g. the agent reported again meanwhile) is dropped and the server's view restored. */
+async function flushFollowUps(out: FlushResult): Promise<void> {
+  for (const f of (await kv.get<FollowUp[]>("followups")) ?? []) {
+    try {
+      const r = await api<{ decision: DecisionView }>(`/api/decisions/${f.id}/${f.action}`, { body: {}, timeoutMs: 15_000 })
+      await saveDecisions([r.decision])
+      out.sent++
+    } catch (err) {
+      if (err instanceof Offline) return
+      if (!(err instanceof ApiError && err.code === "retry_pending")) out.errors.push(`${f.id}: ${err instanceof ApiError ? err.message : String(err)}`)
+      await api<{ decision: DecisionView }>(`/api/decisions/${f.id}`).then((r) => saveDecisions([r.decision])).catch(() => {})
+    }
+    const left = ((await kv.get<FollowUp[]>("followups")) ?? []).filter((x) => !(x.id === f.id && x.action === f.action))
+    await kv.set("followups", left)
+  }
+}
+
 export interface FlushResult {
   sent: number
   late: string[]
@@ -117,5 +153,6 @@ export async function flushOutbox(): Promise<FlushResult> {
       out.errors.push(msg)
     }
   }
+  await flushFollowUps(out)
   return out
 }
