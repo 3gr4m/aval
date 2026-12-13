@@ -26,6 +26,27 @@ export function ResultNote({ r, compact }: { r: ExecutionResult; compact?: boole
   )
 }
 
+export type FollowUpFn = (d: DecisionView, action: "dismiss" | "retry") => void
+
+/**
+ * What the owner can do about a failed execution: ask the agent to retry (Aval only tells the agent;
+ * it runs under the original approval) or dismiss it from the inbox. Once a retry is requested, it
+ * waits for the agent's next report.
+ */
+export function FailedActions({ d, onFollowUp }: { d: DecisionView; onFollowUp: FollowUpFn }) {
+  if (d.result?.status !== "failed" || !(d.state === "approved" || d.state === "edited")) return null
+  if (d.retry_requested_at) return <div class="row failed-actions"><span class="chip retry">Retry requested</span><span class="small">{relTime(d.retry_requested_at)}, waiting for the agent</span></div>
+  const retry = () => {
+    if (confirm("Ask the agent to run the approved action again? It runs under your original approval; the agent decides whether that is still right or asks you again.")) onFollowUp(d, "retry")
+  }
+  return (
+    <div class="row failed-actions">
+      <button onClick={(e) => { e.preventDefault(); e.stopPropagation(); retry() }}>Ask agent to retry</button>
+      {!d.failure_dismissed_at && <button class="link" onClick={(e) => { e.preventDefault(); e.stopPropagation(); onFollowUp(d, "dismiss") }}>Dismiss</button>}
+    </div>
+  )
+}
+
 export function relTime(iso: string, future = false): string {
   const ms = new Date(iso).getTime() - Date.now()
   const abs = Math.abs(ms)
@@ -479,7 +500,7 @@ function QuestionForm({ q, answers, onAnswer }: { q: QuestionDetail; answers: (s
 }
 
 /** Detail: everything about the request, editing (message text, editable fields) and a one-tap decision. */
-export function DetailView(props: { d: DecisionView; initial?: Draft; select: boolean; onDraft: (d: Draft | null) => void; onSigned: SignedFn; events: { at: string; kind: string }[] | null; decisionLabel: Record<string, string> }) {
+export function DetailView(props: { d: DecisionView; initial?: Draft; select: boolean; onDraft: (d: Draft | null) => void; onSigned: SignedFn; onFollowUp: FollowUpFn; events: { at: string; kind: string }[] | null; decisionLabel: Record<string, string> }) {
   const { d } = props
   const [edits, setEdits] = useState<Record<number, Record<string, string>>>(props.initial?.edits ?? {})
   const [editing, setEditing] = useState(false)
@@ -554,6 +575,7 @@ export function DetailView(props: { d: DecisionView; initial?: Draft; select: bo
           {d.decided_via && d.decided_via !== "passkey" && d.decided_via !== "device" && <p class="small">{decidedViaText(d.decided_via)}</p>}
           {d.granted?.comment && <p>Comment: {d.granted.comment}</p>}
           {d.result && <ResultNote r={d.result} />}
+          <FailedActions d={d} onFollowUp={props.onFollowUp} />
           {props.events && <ul class="small">{props.events.map((e, i) => <li key={i}>{new Date(e.at).toLocaleString(undefined)} — {e.kind}</li>)}</ul>}
         </div>
       )}

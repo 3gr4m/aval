@@ -73,6 +73,10 @@ ALTER TABLE decisions ADD COLUMN IF NOT EXISTS result jsonb;
 ALTER TABLE decisions ADD COLUMN IF NOT EXISTS executed_at timestamptz;
 ALTER TABLE decisions ADD COLUMN IF NOT EXISTS escalated_at timestamptz;
 ALTER TABLE decisions ADD COLUMN IF NOT EXISTS decided_by jsonb;
+-- After a failed execution: the owner dismissed it from the inbox, or asked the agent to retry. Each
+-- applies to the result it was taken on: a later result (executed_at) supersedes it.
+ALTER TABLE decisions ADD COLUMN IF NOT EXISTS failure_dismissed_at timestamptz;
+ALTER TABLE decisions ADD COLUMN IF NOT EXISTS retry_requested_at timestamptz;
 ALTER TABLE decisions DROP COLUMN IF EXISTS whats_at;
 -- API v2 (docs/api-v2.md): kind, notify hint and optional per-request callback (url + signing secret).
 ALTER TABLE decisions ADD COLUMN IF NOT EXISTS api_version int NOT NULL DEFAULT 1;
@@ -229,6 +233,25 @@ CREATE TABLE IF NOT EXISTS callback_deliveries (
   delivered_at timestamptz
 );
 CREATE INDEX IF NOT EXISTS callback_due ON callback_deliveries (status, next_at);
+-- Signals to the requester after the final state (today only retry_requested: the owner asked the
+-- agent to try a failed execution again). Same delivery as callback_deliveries (signed with the
+-- request's secret, same retries and SSRF guard), but a request may have several over time, so they
+-- live apart from the one-per-request final callback.
+CREATE TABLE IF NOT EXISTS callback_signals (
+  id text PRIMARY KEY,
+  decision_id text NOT NULL,
+  event text NOT NULL,
+  url text NOT NULL,
+  body text,
+  status text NOT NULL DEFAULT 'pending',
+  attempts int NOT NULL DEFAULT 0,
+  next_at timestamptz NOT NULL DEFAULT now(),
+  last_error text,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  delivered_at timestamptz
+);
+CREATE INDEX IF NOT EXISTS callback_signals_due ON callback_signals (status, next_at);
+CREATE INDEX IF NOT EXISTS callback_signals_decision ON callback_signals (decision_id);
 -- API v2 standing approvals: created when the approver signs a request that asked for one. hash =
 -- digest of kind + tool + input as approved (after edits). uses_left NULL = no use limit,
 -- expires_at NULL = no time limit (at least one of the two is set).

@@ -202,6 +202,29 @@ describe("mcp: tools", () => {
     expect((await tool(client, "get_request", { id, wait: 0 })).structuredContent.execution).toMatchObject({ status: "ok", summary: "restarted" })
   })
 
+  it("retry requested by the approver: get_request and list_requests show it until the next report_result", async () => {
+    const client = await connect()
+    const id = (await tool(client, "request_approval", { ...restart, title: "Restart the queue", wait: 0 })).structuredContent.id as string
+    await approve(id)
+    expect((await tool(client, "report_result", { id, status: "failed", exit_code: 1, summary: "timeout" })).isError).toBeFalsy()
+    expect((await tool(client, "get_request", { id, wait: 0 })).structuredContent.retry_requested_at).toBeNull()
+    expect((await tool(client, "list_requests", { retry_requested: true })).structuredContent.requests.map((x: { id: string }) => x.id)).not.toContain(id)
+
+    const asked = await device("POST", `/api/decisions/${id}/retry`, {})
+    expect(asked.status, JSON.stringify(asked.body)).toBe(200)
+    const g = await tool(client, "get_request", { id, wait: 0 })
+    expect(g.structuredContent.retry_requested_at).toBe(asked.body.decision.retry_requested_at)
+    expect(g.structuredContent.execution).toMatchObject({ status: "failed", summary: "timeout" })
+    expect(text(g)).toMatch(/RETRY REQUESTED.*original approval and receipt.*report_result.*new request/s)
+    const l = await tool(client, "list_requests", { retry_requested: true })
+    expect(l.structuredContent.requests.map((x: { id: string }) => x.id)).toEqual([id])
+    expect(text(l)).toContain(`${id} approved (retry requested)`)
+
+    expect((await tool(client, "report_result", { id, status: "ok", summary: "restarted" })).isError).toBeFalsy()
+    expect((await tool(client, "get_request", { id, wait: 0 })).structuredContent).toMatchObject({ retry_requested_at: null, execution: { status: "ok" } })
+    expect((await tool(client, "list_requests", { retry_requested: true })).structuredContent.requests).toEqual([])
+  })
+
   it("request_approval holds the call and returns the decision when it comes in time", async () => {
     const client = await connect()
     const calling = tool(client, "request_approval", { ...restart, title: "Held over MCP", wait: 10 })

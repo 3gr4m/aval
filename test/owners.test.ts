@@ -15,7 +15,9 @@ import { migrate } from "../src/server/db.js"
 import { IdentityError, oidcVerifier } from "../src/server/identity.js"
 import { Policy } from "../src/server/policy.js"
 import { createNotifier, type PushPayload } from "../src/server/push.js"
-import { receiptSigner } from "../src/server/receipts.js"
+import { createCallbackDeliverer } from "../src/server/callbacks.js"
+import { createReceipts, receiptSigner } from "../src/server/receipts.js"
+import { createEmitter, parseWebhooks, verify } from "../src/server/webhooks.js"
 import { insertLegacy, LEGACY_DETAILS } from "./helpers/legacy.js"
 import { memoryDb } from "./helpers/pglite.js"
 import { SoftAuthenticator } from "./helpers/softauthn.js"
@@ -392,6 +394,138 @@ describe("ownership: failed execution", () => {
     expect(sent[0]!.payload).toEqual({ title: "Aval", body: "An approved request failed to run.", url: `/a/d/${a1}`, tag: `aval-failed-${a1}` })
     const notifier = createNotifier({ db: w.db, vapid: null, apns: null, emitter: { decision: async () => {}, batch: async () => {}, person: async () => {} }, deliverer: { deliverDue: async () => 0 } })
     expect(await notifier.notifyFailed({ id: a1, client: "agent-one", owner_subject: null, binding_message: "x", result: { status: "failed", at: new Date().toISOString() } })).toBe(0)
+  })
+})
+
+describe("ownership: after a failed execution (dismiss, retry)", () => {
+  const CB = "https://callbacks.example.test/aval"
+  /** Open sign-up, an instance webhook without origins (owner guard), callbacks captured, failure pushes counted. */
+  async function retryWorld() {
+    const pushed: string[] = []
+    const hooks = parseWebhooks(JSON.stringify([{ id: "all", url: "https://hooks.example.test/all", secret: "s" }]))
+    const w = await world({ openSignup: true, callbackAllowPrivate: true }, {
+      emitter: createEmitter(hooks, ORIGIN, { defaultOwner: "alice", openSignup: true }),
+      push: { kick() {}, sendToDevice: async () => 0, notifyFailed: async (row) => (pushed.push(row.id), 1), allowedEndpoint: () => true },
+    })
+    const received: { headers: Record<string, string>; body: string }[] = []
+    const fetchImpl = (async (_url: string, init?: RequestInit) => {
+      received.push({ headers: Object.fromEntries(new Headers(init?.headers).entries()), body: String(init?.body) })
+      return new Response("ok", { status: 200 })
+    }) as typeof fetch
+    const { privateKey } = await generateKeyPair("EdDSA", { extractable: true })
+    const callbacks = createCallbackDeliverer({ db: w.db, receipts: createReceipts(w.db, await receiptSigner({ ...(await exportJWK(privateKey)), kid: "t9" }, ORIGIN)), allowPrivate: true, publicOrigin: ORIGIN, fetchImpl })
+    /** Opens, approves and reports a failed run; returns the id and the callback secret. */
+    const failed = async (secret: string, p: Person, title: string) => {
+      const r = await w.as(secret)("POST", "/v2/requests", { ...job(title), callback: { url: CB } })
+      expect(r.status, JSON.stringify(r.body)).toBe(202)
+      expect((await approve(w, p, [r.body.id])).status).toBe(200)
+      expect((await w.as(secret)("POST", `/v2/requests/${r.body.id}/result`, { status: "failed", exit_code: 3, summary: "disk full" })).status).toBe(200)
+      return { id: r.body.id as string, cbSecret: r.body.callback_secret as string }
+    }
+    const view = async (p: Person, id: string) => (await inbox(w, p)).find((d) => d.id === id)!
+    return { w, pushed, received, callbacks, failed, view }
+  }
+
+  it("dismiss: owner only, leaves the inbox section, history keeps the failure; a new failure comes back", async () => {
+    const { w, failed, view } = await retryWorld()
+    const { id } = await failed(SECRET, w.alice, "Alice deploy")
+    expect(await view(w.alice, id)).toMatchObject({ result: { status: "failed" }, failure_dismissed_at: null, retry_requested_at: null })
+    expect((await w.as(w.bob)("POST", `/api/decisions/${id}/dismiss`, {})).status).toBe(404)
+    const before = await w.as(w.alice)("GET", "/api/inbox?since=0")
+    const d = await w.as(w.alice)("POST", `/api/decisions/${id}/dismiss`, {})
+    expect(d.status, JSON.stringify(d.body)).toBe(200)
+    expect(d.body.decision.failure_dismissed_at).toEqual(expect.any(String))
+    // the device's incremental sync sees the change; the failure itself stays (history badge)
+    const after = await w.as(w.alice)("GET", `/api/inbox?since=${before.body.cursor}`)
+    expect(after.body.decisions.map((x: DecisionView) => x.id)).toEqual([id])
+    expect(after.body.decisions[0]).toMatchObject({ result: { status: "failed", summary: "disk full" }, failure_dismissed_at: d.body.decision.failure_dismissed_at })
+    // again: same answer, no new event
+    expect((await w.as(w.alice)("POST", `/api/decisions/${id}/dismiss`, {})).body.decision.failure_dismissed_at).toBe(d.body.decision.failure_dismissed_at)
+    const ev = await w.db.query<{ kind: string; data: { by: string } }>("SELECT kind, data FROM events WHERE decision_id = $1 AND kind = 'failure_dismissed'", [id])
+    expect(ev.rows).toEqual([{ kind: "failure_dismissed", data: { by: w.alice.deviceId } }])
+    // the agent reports again and fails again: back in the section
+    expect((await w.env("POST", `/v2/requests/${id}/result`, { status: "failed", summary: "still full" })).status).toBe(200)
+    expect(await view(w.alice, id)).toMatchObject({ result: { summary: "still full" }, failure_dismissed_at: null })
+    // nothing to dismiss on a pending request or a successful run
+    const open1 = await open(w, SECRET, job("Pending one"))
+    expect((await w.as(w.alice)("POST", `/api/decisions/${open1}/dismiss`, {})).body.error).toBe("not_failed")
+    expect((await w.env("POST", `/v2/requests/${id}/result`, { status: "ok" })).status).toBe(200)
+    const ok = await w.as(w.alice)("POST", `/api/decisions/${id}/dismiss`, {})
+    expect([ok.status, ok.body.error]).toEqual([409, "not_failed"])
+  })
+
+  it("retry: recorded, signed callback signal, webhook, GET and filter; one pending at a time; a new result answers it", async () => {
+    const { w, pushed, received, callbacks, failed, view } = await retryWorld()
+    const { id, cbSecret } = await failed(SECRET, w.alice, "Alice deploy")
+    expect(pushed).toEqual([id])
+    expect(await callbacks.deliverDue()).toBe(1) // the final callback (approved)
+    received.length = 0
+    await w.db.query("DELETE FROM webhook_deliveries")
+
+    // not this person's request; not failed
+    expect((await w.as(w.bob)("POST", `/api/decisions/${id}/retry`, {})).status).toBe(404)
+    const open1 = await open(w, SECRET, job("Pending one"))
+    const notFailed = await w.as(w.alice)("POST", `/api/decisions/${open1}/retry`, {})
+    expect([notFailed.status, notFailed.body.error]).toEqual([409, "not_failed"])
+    expect((await w.db.query("SELECT 1 FROM webhook_deliveries WHERE event_type = 'decision.retry_requested'")).rowCount).toBe(0)
+
+    const r = await w.as(w.alice)("POST", `/api/decisions/${id}/retry`, {})
+    expect(r.status, JSON.stringify(r.body)).toBe(200)
+    const at = r.body.decision.retry_requested_at as string
+    expect(at).toEqual(expect.any(String))
+    expect(await view(w.alice, id)).toMatchObject({ retry_requested_at: at, result: { status: "failed" } })
+    const again = await w.as(w.alice)("POST", `/api/decisions/${id}/retry`, {})
+    expect([again.status, again.body.error, again.body.retry_requested_at]).toEqual([409, "retry_pending", at])
+    const ev = await w.db.query<{ data: { by: string } }>("SELECT data FROM events WHERE decision_id = $1 AND kind = 'retry_requested'", [id])
+    expect(ev.rows.map((x) => x.data)).toEqual([{ by: w.alice.deviceId }])
+
+    // instance webhook (alice is the default owner)
+    const hooks = (await w.db.query<{ event_type: string; body: string }>("SELECT event_type, body FROM webhook_deliveries WHERE decision_id = $1", [id])).rows
+    expect(hooks.map((h) => h.event_type)).toEqual(["decision.retry_requested"])
+    expect(JSON.parse(hooks[0]!.body).data.decision).toMatchObject({ id, state: "approved", result: { status: "failed" }, retry_requested_at: at })
+
+    // callback signal: Standard Webhooks signature with the request's secret, the result object plus event
+    expect(await callbacks.deliverDue()).toBe(1)
+    expect(await callbacks.deliverDue()).toBe(0)
+    expect(received).toHaveLength(1)
+    const msg = received[0]!
+    expect(verify(cbSecret, { id: msg.headers["webhook-id"]!, timestamp: msg.headers["webhook-timestamp"]!, signature: msg.headers["webhook-signature"]! }, msg.body)).toBe(true)
+    const body = JSON.parse(msg.body)
+    expect(body).toMatchObject({ event: "retry_requested", id, state: "approved", retry_requested_at: at, execution: { status: "failed", summary: "disk full" } })
+    expect(body.receipt).toEqual(expect.any(String))
+    const delivered = await w.db.query<{ data: Record<string, unknown> }>("SELECT data FROM events WHERE decision_id = $1 AND kind = 'callback_delivered' ORDER BY id", [id])
+    expect(delivered.rows.map((x) => x.data)).toEqual([{ attempts: 1 }, { event: "retry_requested", attempts: 1 }])
+
+    // the agent sees it in GET and with the filter
+    expect((await w.env("GET", `/v2/requests/${id}`)).body).toMatchObject({ retry_requested_at: at })
+    expect((await w.env("GET", "/v2/requests?retry_requested=true")).body.requests.map((x: { id: string }) => x.id)).toEqual([id])
+    expect((await w.env("GET", "/v2/requests?retry_requested=false")).body.requests.map((x: { id: string }) => x.id)).not.toContain(id)
+
+    // it retries and fails again: pushed again, back in the section, the retry request is answered
+    expect((await w.env("POST", `/v2/requests/${id}/result`, { status: "failed", summary: "still full" })).status).toBe(200)
+    expect(pushed).toEqual([id, id])
+    expect(await view(w.alice, id)).toMatchObject({ retry_requested_at: null, failure_dismissed_at: null, result: { summary: "still full" } })
+    expect((await w.env("GET", `/v2/requests/${id}`)).body.retry_requested_at).toBeNull()
+    expect((await w.env("GET", "/v2/requests?retry_requested=true")).body.requests).toEqual([])
+    // so a new retry request is allowed; then an ok result clears it
+    expect((await w.as(w.alice)("POST", `/api/decisions/${id}/retry`, {})).status).toBe(200)
+    expect((await w.env("POST", `/v2/requests/${id}/result`, { status: "ok", summary: "done" })).status).toBe(200)
+    expect(pushed).toEqual([id, id])
+    expect(await view(w.alice, id)).toMatchObject({ result: { status: "ok" } })
+    expect((await w.env("GET", `/v2/requests/${id}`)).body).toMatchObject({ retry_requested_at: null, execution: { status: "ok" } })
+    expect((await w.as(w.alice)("POST", `/api/decisions/${id}/retry`, {})).body.error).toBe("not_failed")
+  })
+
+  it("retry on another person's request (open sign-up): their callback, no instance webhook", async () => {
+    const { w, received, callbacks, failed } = await retryWorld()
+    const bobKey = await newKey(w, w.bob, "laptop")
+    const { id } = await failed(bobKey.secret, w.bob, "Bob deploy")
+    expect((await w.as(w.alice)("POST", `/api/decisions/${id}/retry`, {})).status).toBe(404)
+    expect((await w.as(w.bob)("POST", `/api/decisions/${id}/retry`, {})).status).toBe(200)
+    expect((await w.db.query("SELECT 1 FROM webhook_deliveries")).rowCount).toBe(0)
+    await callbacks.deliverDue()
+    expect(received.map((m) => JSON.parse(m.body).event ?? "final").sort()).toEqual(["final", "retry_requested"])
+    expect((await w.as(bobKey.secret)("GET", "/v2/requests?retry_requested=true")).body.requests.map((x: { id: string }) => x.id)).toEqual([id])
   })
 })
 

@@ -219,12 +219,13 @@ describe("retention", () => {
     await w.db.query(`UPDATE standing_approvals SET created_at = ${old}, revoked_at = CASE WHEN revoked_at IS NULL THEN NULL ELSE ${old} END`)
     await w.db.query(`UPDATE webhook_deliveries SET status = 'delivered', created_at = ${old}`)
     await w.db.query(`UPDATE batches SET received_at = ${old}`)
+    await w.db.query("INSERT INTO callback_signals (id, decision_id, event, url, status) VALUES ('msg_old', $1, 'retry_requested', 'https://cb.example.test', 'delivered')", [oldDone])
 
     const n = await purgeRetention(w.db, 30, { batchSize: 1 }) // batches of one: the loop goes round
     expect(n).toMatchObject({ decisions: 3, standing: 1 })
     const left = (await w.db.query<{ id: string }>("SELECT id FROM decisions ORDER BY id")).rows.map((r) => r.id).sort()
     expect(left).toEqual([recentDone, stillOpen, standingSrc].sort())
-    for (const table of ["events", "grants", "callback_deliveries", "webhook_deliveries"]) {
+    for (const table of ["events", "grants", "callback_deliveries", "callback_signals", "webhook_deliveries"]) {
       expect((await w.db.query(`SELECT count(*)::int AS n FROM ${table} WHERE decision_id = ANY($1)`, [[oldDone, oldDenied, revokedSrc]])).rows[0], table).toEqual({ n: 0 })
     }
     expect((await w.db.query("SELECT count(*)::int AS n FROM grant_uses")).rows[0]).toEqual({ n: 0 })

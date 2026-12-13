@@ -30,12 +30,12 @@ import { createReceipts, type ReceiptSigner } from "./receipts.js"
 import { basePathOf, logEvent, originOf, randomToken, readBody, safeEqual, sha256hex, stripBase } from "./util.js"
 import { mountWeb } from "./web.js"
 import { randomInt } from "node:crypto"
-import { audienceOf, toView, type DecisionRow } from "./views.js"
+import { audienceOf, failureDismissed, pendingRetry, toView, type DecisionRow } from "./views.js"
 import { IdentityError, type IdentityVerifier } from "./identity.js"
 import type { Emitter } from "./webhooks.js"
 import { mountPages, pagesPresent } from "./pages.js"
 import { parseWatchKey, publicKeySha256, verifyWatchSig, WatchKeyError } from "./watch.js"
-import { enqueueCallback } from "./callbacks.js"
+import { enqueueCallback, enqueueSignal } from "./callbacks.js"
 import { mountV2, onV2Decided, type Requester } from "./v2.js"
 import { mountMcp } from "./mcp.js"
 import { clientAddress, DEFAULT_MAX_BODY_BYTES, DEFAULT_OPEN_RATE_LIMIT, purgeExpired, RateLimiter } from "./limits.js"
@@ -457,7 +457,7 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
         filter += ` AND owner_subject = $${params.length}`
       }
       const r = await q<DecisionRow>(
-        `UPDATE decisions SET result = $2, executed_at = now(), rev = nextval('rev_seq')
+        `UPDATE decisions SET result = $2, executed_at = clock_timestamp(), rev = nextval('rev_seq')
           WHERE id = $1 ${filter} AND state IN ('approved','edited') RETURNING *`,
         params,
       )
@@ -864,6 +864,58 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
     return c.json({ sent })
   })
 
+  // After a failed execution the owner may dismiss it (it leaves the inbox's "Failed to run" section;
+  // history keeps it) or ask the agent to retry. Neither signs anything nor releases anything new:
+  // Aval only records the wish and tells the requester (callback signal, webhook). A retry re-executes
+  // under the original approval and receipt; whether that is still right is the agent's call.
+  const FAILED = `state IN ('approved','edited') AND result->>'status' = 'failed'`
+  /** Why a follow-up on a failed result does not apply: 404 (not this person's) or 409. */
+  async function followUpRefusal(c: Context, id: string) {
+    const row = (await db.query<DecisionRow>("SELECT * FROM decisions WHERE id = $1 AND owner_subject = $2", [id, c.get("device").subject])).rows[0]
+    if (!row) return c.json({ error: "not_found" }, 404)
+    if (row.result?.status !== "failed" || !["approved", "edited"].includes(row.state)) return c.json({ error: "not_failed", error_description: `${row.id} has no failed execution` }, 409)
+    return c.json({ error: "retry_pending", error_description: `${row.id}: a retry was already requested and the agent has not reported again`, retry_requested_at: pendingRetry(row) }, 409)
+  }
+
+  app.post("/api/decisions/:id/dismiss", async (c) => {
+    const dev = c.get("device")
+    const id = c.req.param("id").toUpperCase()
+    const out = await db.tx(async (q) => {
+      const cur = (await q<DecisionRow>(`SELECT * FROM decisions WHERE id = $1 AND owner_subject = $2 AND ${FAILED} FOR UPDATE`, [id, dev.subject])).rows[0]
+      if (!cur) return null
+      if (failureDismissed(cur)) return cur // already dismissed: same answer
+      const r = await q<DecisionRow>("UPDATE decisions SET failure_dismissed_at = clock_timestamp(), rev = nextval('rev_seq') WHERE id = $1 RETURNING *", [cur.id])
+      await logEvent(q, cur.id, "failure_dismissed", { by: dev.id })
+      return r.rows[0]!
+    })
+    if (!out) return followUpRefusal(c, id)
+    return c.json({ decision: toView(out) })
+  })
+
+  app.post("/api/decisions/:id/retry", async (c) => {
+    const dev = c.get("device")
+    const id = c.req.param("id").toUpperCase()
+    // At most one pending retry request: a new one only after the agent reported again.
+    const out = await db.tx(async (q) => {
+      const r = await q<DecisionRow>(
+        `UPDATE decisions SET retry_requested_at = clock_timestamp(), rev = nextval('rev_seq')
+          WHERE id = $1 AND owner_subject = $2 AND ${FAILED}
+            AND (retry_requested_at IS NULL OR executed_at IS NULL OR retry_requested_at <= executed_at)
+          RETURNING *`,
+        [id, dev.subject],
+      )
+      const row = r.rows[0]
+      if (!row) return null
+      await logEvent(q, row.id, "retry_requested", { by: dev.id })
+      await emitter.decision(q, "decision.retry_requested", row)
+      await enqueueSignal(q, row, "retry_requested")
+      return row
+    })
+    if (!out) return followUpRefusal(c, id)
+    push.kick() // deliver the callback and the webhook now
+    return c.json({ decision: toView(out) })
+  })
+
   app.get("/api/inbox", async (c) => {
     const since = Math.max(Number(c.req.query("since") ?? 0) || 0, 0)
     await db.tx((q) => expireDue(q, emitter))
@@ -1252,6 +1304,7 @@ export async function deletePerson(q: Db["query"], subject: string): Promise<Rec
   await q("DELETE FROM grant_uses WHERE jti IN (SELECT jti FROM grants WHERE decision_id = ANY($1))", [decisions])
   await q("DELETE FROM grants WHERE decision_id = ANY($1)", [decisions])
   await q("DELETE FROM callback_deliveries WHERE decision_id = ANY($1)", [decisions])
+  await q("DELETE FROM callback_signals WHERE decision_id = ANY($1)", [decisions])
   // Every webhook delivery about the person, whatever its status (the receiver already has the
   // delivered ones): their requests, batches and person events. Rows from before the owner column
   // are matched on the body.

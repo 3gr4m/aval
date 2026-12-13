@@ -43,7 +43,24 @@ export interface DecisionRow {
   owner_subject?: string | null
   /** Credential that opened it: an agent key id (`ak_…`) or `env:<name>`; null on rows from before. */
   credential_id?: string | null
+  /** When the last result was recorded (database clock). */
+  executed_at?: Date | null
+  /** The owner dismissed the failed result from the inbox (applies while no later result exists). */
+  failure_dismissed_at?: Date | null
+  /** The owner asked the agent to retry the failed execution (pending while no later result exists). */
+  retry_requested_at?: Date | null
 }
+
+/** A follow-up taken on the current result: set and later than the result it was taken on. */
+function onCurrentResult(at: Date | null | undefined, r: Pick<DecisionRow, "executed_at">): string | null {
+  return at && r.executed_at && at.getTime() > r.executed_at.getTime() ? at.toISOString() : null
+}
+
+/** The retry request still waiting for a new result (null when none, or when the agent already reported again). */
+export const pendingRetry = (r: Pick<DecisionRow, "executed_at" | "retry_requested_at">): string | null => onCurrentResult(r.retry_requested_at, r)
+
+/** The dismissal of the current failed result (null when not dismissed, or when a later result replaced it). */
+export const failureDismissed = (r: Pick<DecisionRow, "executed_at" | "failure_dismissed_at">): string | null => onCurrentResult(r.failure_dismissed_at, r)
 
 /**
  * Receipt `aud`: the credential name for env credentials; `<owner>/<name>` for agent keys a person
@@ -74,6 +91,7 @@ export function toView(r: DecisionRow): DecisionView {
     granted: r.granted ?? null,
     decided_via: r.decided_via ?? null,
     result: r.result ?? null,
+    ...(r.result?.status === "failed" ? { failure_dismissed_at: failureDismissed(r), retry_requested_at: pendingRetry(r) } : {}),
     ...(r.api_version === 2 && r.kind ? { kind: r.kind } : {}),
   }
 }

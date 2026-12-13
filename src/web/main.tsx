@@ -5,11 +5,11 @@ import { startAuthentication, startRegistration } from "@simplewebauthn/browser"
 import { b64url } from "../core/b64"
 import { buildGranted, grantedHash } from "../core/aval"
 import type { DecisionView, Draft } from "../core/types"
-import { Card, decidedViaText, DetailView, onlyQuestions, relTime, ResultNote, type SignedFn } from "./cards"
+import { Card, decidedViaText, DetailView, FailedActions, onlyQuestions, relTime, ResultNote, type FollowUpFn, type SignedFn } from "./cards"
 import { api, ApiError, Offline } from "./api"
 import { appPath, href } from "./base"
 import { finishLogin, startLogin } from "./oidc"
-import { flushOutbox, prepareBatch, queueDenials, signPrepared, type Prepared } from "./sign"
+import { flushOutbox, prepareBatch, queueDenials, queueFollowUp, signPrepared, type Prepared } from "./sign"
 import { allDecisions, delOutbox, getDraft, idb, kv, outbox, putDraft, saveDecisions, type OutboxBatch } from "./store"
 import { WatchSettings } from "./watch"
 import "./styles.css"
@@ -211,7 +211,7 @@ function Callback({ config, onDone }: { config: Config; onDone: (msg: string) =>
   )
 }
 
-function Inbox(props: { decisions: DecisionView[]; drafts: Record<string, Draft>; queued: Set<string>; select: boolean; onDraft: (id: string, d: Draft | null) => void; onSigned: SignedFn }) {
+function Inbox(props: { decisions: DecisionView[]; drafts: Record<string, Draft>; queued: Set<string>; select: boolean; onDraft: (id: string, d: Draft | null) => void; onSigned: SignedFn; onFollowUp: FollowUpFn }) {
   const { decisions, drafts, queued } = props
   const open = decisions.filter((d) => isOpen(d) && !queued.has(d.id))
   const groups = new Map<string, DecisionView[]>()
@@ -222,20 +222,23 @@ function Inbox(props: { decisions: DecisionView[]; drafts: Record<string, Draft>
   }
   const ready = open.filter((d) => drafts[d.id])
   // Approved requests whose execution failed in the last day: shown above the inbox, so a failure
-  // reported while the person was away is seen on the next open.
+  // reported while the person was away is seen on the next open. Dismissed ones leave it (History keeps them).
   const since = Date.now() - 86_400_000
-  const failed = decisions.filter((d) => d.result?.status === "failed" && Date.parse(d.result.at) >= since).sort((a, b) => b.result!.at.localeCompare(a.result!.at))
+  const failed = decisions.filter((d) => d.result?.status === "failed" && !d.failure_dismissed_at && Date.parse(d.result.at) >= since).sort((a, b) => b.result!.at.localeCompare(a.result!.at))
   return (
     <main>
       {failed.length > 0 && (
         <section>
           <h2 class="group">Failed to run <span class="small">({failed.length})</span></h2>
           {failed.map((d) => (
-            <a key={d.id} class="card failed" href={href(`/d/${d.id}`)} onClick={(e) => { e.preventDefault(); go(`/d/${d.id}`) }}>
-              <div class="row"><span class="id">{d.id}</span><span class="grow" /><span class="small">{d.origin.client}</span></div>
-              <div class="binding">{d.binding_message}</div>
-              <ResultNote r={d.result!} compact />
-            </a>
+            <div key={d.id} class="card failed">
+              <a class="plain" href={href(`/d/${d.id}`)} onClick={(e) => { e.preventDefault(); go(`/d/${d.id}`) }}>
+                <div class="row"><span class="id">{d.id}</span><span class="grow" /><span class="small">{d.origin.client}</span></div>
+                <div class="binding">{d.binding_message}</div>
+                <ResultNote r={d.result!} compact />
+              </a>
+              <FailedActions d={d} onFollowUp={props.onFollowUp} />
+            </div>
           ))}
         </section>
       )}
@@ -257,11 +260,11 @@ function Inbox(props: { decisions: DecisionView[]; drafts: Record<string, Draft>
   )
 }
 
-function DetailPage(props: { d: DecisionView; initial?: Draft; select: boolean; onDraft: (d: Draft | null) => void; onSigned: SignedFn }) {
+function DetailPage(props: { d: DecisionView; initial?: Draft; select: boolean; onDraft: (d: Draft | null) => void; onSigned: SignedFn; onFollowUp: FollowUpFn }) {
   const [events, setEvents] = useState<{ at: string; kind: string }[] | null>(null)
   useEffect(() => {
     if (!isOpen(props.d)) api<{ events: { at: string; kind: string }[] }>(`/api/decisions/${props.d.id}`).then((r) => setEvents(r.events)).catch(() => setEvents(null))
-  }, [props.d.id, props.d.state])
+  }, [props.d.id, props.d.state, props.d.rev])
   return <DetailView {...props} events={events} decisionLabel={DECISION_LABEL} />
 }
 
@@ -540,6 +543,8 @@ function DeleteAccount({ onMsg }: { onMsg: (m: string) => void }) {
   return (
     <>
       <h2>Account</h2>
+      <div class="actions"><button onClick={() => { if (confirm("Forget this device? You will need to sign in again.")) void forgetThisDevice() }}>Sign out</button></div>
+      <p class="small">Signs this device out: it stops receiving notifications and forgets what it stored. Your signing passkey and your requests stay.</p>
       {opts ? (
         <div class="actions">
           <button class="deny" onClick={() => void confirmDelete()}>Confirm with your passkey</button>
@@ -647,7 +652,7 @@ function App() {
       if (e instanceof Offline) setOnline(false)
       else if (e instanceof ApiError && e.status === 401) {
         // Device revoked: clean reset (local enrollment, batches, drafts and inbox) and back to enrollment.
-        for (const k of ["device_token", "credential_id", "credentials", "cursor"]) await kv.del(k)
+        for (const k of ["device_token", "credential_id", "credentials", "cursor", "followups"]) await kv.del(k)
         for (const st of ["outbox", "drafts", "inbox"] as const) await idb.clear(st)
         setMsg("This device was disconnected. Enroll again.")
         setToken(null)
@@ -687,6 +692,13 @@ function App() {
   const onSigned: SignedFn = (m) => {
     setMsg(m)
     void sync()
+  }
+  const onFollowUp: FollowUpFn = (d, action) => {
+    void queueFollowUp(d, action).then(async () => {
+      await reload()
+      setMsg(action === "retry" ? "Retry requested. The agent is told; it decides whether to run it again." : "Dismissed. It stays in History.")
+      await sync()
+    }).catch((e) => setMsg(String((e as Error).message ?? e)))
   }
   const setDraft = async (id: string, d: Draft | null) => {
     if (d) await putDraft(id, d)
@@ -733,8 +745,8 @@ function App() {
         </div>
       )}
       {!online && <div class="banner">Offline. You can decide and sign; it is sent when you are back online.{lastSync ? ` Last sync ${relTime(lastSync)}.` : ""}</div>}
-      {path === "/" && <Inbox decisions={decisions} drafts={drafts} queued={queued} select={select} onDraft={setDraft} onSigned={onSigned} />}
-      {detailId && (detail ? <DetailPage key={detail.id} d={detail} initial={drafts[detail.id]} select={select} onDraft={(x) => { void setDraft(detail.id, x).then(() => history.back()) }} onSigned={(m) => { onSigned(m); history.back() }} /> : <main class="pad"><p>{detailId} is not on this device yet. Syncing…</p></main>)}
+      {path === "/" && <Inbox decisions={decisions} drafts={drafts} queued={queued} select={select} onDraft={setDraft} onSigned={onSigned} onFollowUp={onFollowUp} />}
+      {detailId && (detail ? <DetailPage key={detail.id} d={detail} initial={drafts[detail.id]} select={select} onDraft={(x) => { void setDraft(detail.id, x).then(() => history.back()) }} onSigned={(m) => { onSigned(m); history.back() }} onFollowUp={onFollowUp} /> : <main class="pad"><p>{detailId} is not on this device yet. Syncing…</p></main>)}
       {path === "/review" && <Review decisions={decisions} drafts={drafts} onSigned={(m) => { setMsg(m); void reload() }} />}
       {path === "/history" && <History decisions={decisions} />}
       {path === "/settings" && <Settings config={config} onMsg={setMsg} />}

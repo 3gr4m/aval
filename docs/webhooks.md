@@ -56,6 +56,7 @@ Body: `{"type": "<event>", "timestamp": "<ISO>", "data": {…}}`.
 | `batch.decided` | a decision was applied: a signed batch, a denial or a standing approval | `{batch_id, decided_via, items: [decision…]}` (only the origins the destination listens to) |
 | `decision.executed` | the requester (`POST /v2/requests/:id/result`, MCP `report_result`) or a resource server (`POST /rs/decisions/:id/result`) reported execution `ok` | `{decision}` with `result` |
 | `decision.failed` | the same, with execution `failed` (the owner is also told by push, see below) | `{decision}` with `result` |
+| `decision.retry_requested` | after a failed execution, the owner asked the requester to retry (Aval executes nothing: the requester decides; see [api-v2.md](api-v2.md#retry-after-a-failure)) | `{decision}` with `result` and `retry_requested_at` |
 | `decision.expired` | the deadline passed without a decision | `{decision}` |
 | `decision.cancelled` | the requester withdrew the request | `{decision}` |
 
@@ -69,6 +70,7 @@ Body: `{"type": "<event>", "timestamp": "<ISO>", "data": {…}}`.
   "created_at": "…", "expires_at": "…", "decided_at": "…",
   "decision": "approved", "decided_via": "passkey", "comment": "…",
   "result": { "status": "ok", "exit_code": 0, "summary": "…", "at": "…" },
+  "retry_requested_at": null, // set while a retry the owner asked for has no newer result
   "url": "https://aval.example.com/d/D-123"
   // "authorization_details": [...] only with include_action
 }
@@ -87,6 +89,11 @@ action failed."), opening the request in the PWA. With `AVAL_PUSH_SHOW_TITLE=0` 
 approved request failed to run.". The PWA marks the request as failed in the detail, in History and
 at the top of the inbox for a day. A `decision.failed` webhook is only needed for systems other
 than the person's own devices.
+
+From the inbox (or the request detail) the owner can dismiss the failure (it leaves the inbox; History
+keeps it; no event is sent) or ask the agent to retry (`decision.retry_requested`, plus the request's
+own callback if it has one). A retry re-executes under the original approval and receipt; the agent
+decides whether that is acceptable or opens a new request.
 
 ### Open sign-up
 

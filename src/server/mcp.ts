@@ -25,7 +25,8 @@ Use it before anything sensitive or hard to undo (deleting, paying, deploying, c
 3. Denied, expired or cancelled: do not do it. Read the approver's comment and adapt.
 4. Pending: call get_request with the id until the state is final. Do not act meanwhile.
 5. After executing, report the outcome with report_result.
-6. To pick up where you left off, list_requests shows your open requests and the approved ones not yet reported.`
+6. To pick up where you left off, list_requests shows your open requests and the approved ones not yet reported.
+7. If an execution failed, the approver may ask you to retry (retry_requested_at is set; list_requests with retry_requested true finds them). A retry runs under the original approval and receipt: run it again only if that is still right, otherwise open a new request. Report the new outcome with report_result.`
 
 // ───────────────────────────── input schemas ─────────────────────────────
 
@@ -174,13 +175,13 @@ const ASK_QUESTION = `Ask the human approver one or more questions you cannot or
 The result has answers aligned with questions (a string, or a list for multi_select), state "answered". Answers are not a signed approval of an action: to then perform something sensitive, call request_approval with that exact action.
 If the result is pending, call get_request with the id until final. denied: the approver refused to answer (read comment).`
 
-const GET_REQUEST = `Read a request you opened and wait for its decision. Holds up to wait seconds (default and max ${MCP_WAIT_MAX_S}) and returns as soon as the request is final; if still pending, call it again with the same id. Final states: approved (with receipt: execute exactly the action in the result), answered, denied (do not do it), expired, cancelled. execution shows what report_result recorded. Use wait: 0 to just read.`
+const GET_REQUEST = `Read a request you opened and wait for its decision. Holds up to wait seconds (default and max ${MCP_WAIT_MAX_S}) and returns as soon as the request is final; if still pending, call it again with the same id. Final states: approved (with receipt: execute exactly the action in the result), answered, denied (do not do it), expired, cancelled. execution shows what report_result recorded; retry_requested_at is set when the approver asked you to retry a failed execution (cleared by your next report_result). Use wait: 0 to just read.`
 
-const LIST_REQUESTS = `List your own requests, newest first, each as the same result object get_request returns. Use it to pick up where you left off (after a restart or in a new session): state "open" finds requests still waiting for the approver; state "approved" with executed false finds approved actions not yet executed and reported. Filters: state (open, final, or states comma-separated: pending, approved, answered, denied, expired, cancelled), session (origin.session), ref ("system:id" of a ref), executed, limit (default 50, max 200).`
+const LIST_REQUESTS = `List your own requests, newest first, each as the same result object get_request returns. Use it to pick up where you left off (after a restart or in a new session): state "open" finds requests still waiting for the approver; state "approved" with executed false finds approved actions not yet executed and reported. With retry_requested true it finds failed executions the approver asked you to retry. Filters: state (open, final, or states comma-separated: pending, approved, answered, denied, expired, cancelled), session (origin.session), ref ("system:id" of a ref), executed, retry_requested, limit (default 50, max 200).`
 
 const CANCEL_REQUEST = "Cancel a request that is still pending (no longer needed, or you will ask differently). Final: the approver no longer sees it as open. Fails if it was already decided."
 
-const REPORT_RESULT = "Report how the execution of an approved request went: status ok or failed, optional exit_code and a short summary. The approver sees it in the history. Call once, after executing the approved action or batch."
+const REPORT_RESULT = "Report how the execution of an approved request went: status ok or failed, optional exit_code and a short summary. The approver sees it in the history. Call once, after executing the approved action or batch (and again after a retry the approver asked for: the new result replaces the old one)."
 
 // ───────────────────────────── rendering ─────────────────────────────
 
@@ -202,6 +203,7 @@ export function summarize(body: Record<string, unknown>): string {
     case "pending":
       return `pending: ${id} is waiting for the approver. Call get_request with id ${quote(id)} to keep waiting. Do not act meanwhile.`
     case "approved": {
+      if (body.retry_requested_at) return `approved, RETRY REQUESTED: the execution of ${id} failed and the approver asked you to try again. A retry runs under the original approval and receipt: if running exactly the same action again is still right, do it once and call report_result; otherwise open a new request.${withComment}`
       const standing = body.standing as { use?: number; of?: number | null } | undefined
       const via = standing ? ` by standing approval (use ${standing.use}${standing.of ? ` of ${standing.of}` : ""})` : ""
       const content = body.content as { edited?: boolean; fields?: { name: string; edited?: boolean }[] } | undefined
@@ -284,6 +286,7 @@ export function createMcpServer(service: V2Service, who: Requester, opts: { vers
         session: str(200).optional().describe("Only requests whose origin.session is this."),
         ref: str(250).optional().describe('Only requests with this ref, as "system:id".'),
         executed: z.boolean().optional().describe("true: execution reported; false: not reported yet."),
+        retry_requested: z.boolean().optional().describe("true: failed executions the approver asked you to retry (no newer report yet)."),
         limit: z.number().int().min(1).max(200).optional().describe("At most this many (default 50)."),
       }),
       outputSchema: z.looseObject({ requests: z.array(resultOutput) }),
@@ -293,7 +296,7 @@ export function createMcpServer(service: V2Service, who: Requester, opts: { vers
       const out = await service.list(who, filters)
       if (out.status >= 400) return toolResult(out)
       const list = out.body.requests as Record<string, unknown>[]
-      const lines = list.map((r) => `${String(r.id)} ${String(r.state)}${r.execution ? " (executed)" : ""}: ${String(r.title)}`)
+      const lines = list.map((r) => `${String(r.id)} ${String(r.state)}${r.retry_requested_at ? " (retry requested)" : r.execution ? " (executed)" : ""}: ${String(r.title)}`)
       const head = list.length ? `${list.length} request${list.length === 1 ? "" : "s"}:` : "no requests match."
       return { content: [{ type: "text", text: [head, ...lines].join("\n") }, { type: "text", text: JSON.stringify(out.body) }], structuredContent: out.body }
     },

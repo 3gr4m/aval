@@ -7,7 +7,7 @@
 import { createHmac } from "node:crypto"
 import type { Db } from "./db.js"
 import { randomToken } from "./util.js"
-import type { DecisionRow } from "./views.js"
+import { pendingRetry, type DecisionRow } from "./views.js"
 
 /** Request events: what a destination without `events` receives. */
 export const DECISION_EVENTS = [
@@ -15,6 +15,7 @@ export const DECISION_EVENTS = [
   "batch.decided",
   "decision.executed",
   "decision.failed",
+  "decision.retry_requested",
   "decision.expired",
   "decision.cancelled",
 ] as const
@@ -99,6 +100,7 @@ export function decisionData(r: DecisionRow, publicOrigin: string, includeAction
     decided_via: r.decided_via ?? null,
     comment: r.granted?.comment || null,
     result: r.result ?? null,
+    retry_requested_at: pendingRetry(r),
     url: `${publicOrigin}/d/${r.id}`,
     ...(includeAction ? { authorization_details: r.granted?.authorization_details ?? r.authorization_details } : {}),
   }
