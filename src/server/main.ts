@@ -48,6 +48,7 @@ const app = createApp({
     openRateLimit: cfg.openRateLimit,
     maxBodyBytes: cfg.maxBodyBytes,
     cspConnectSrc: cfg.cspConnectSrc,
+    cspScriptSrc: cfg.cspScriptSrc,
     pushShowTitle: cfg.pushShowTitle,
     defaultOwner: cfg.defaultOwner,
     openSignup: cfg.oidc.openSignup,
@@ -74,7 +75,7 @@ const app = createApp({
 // With a path in AVAL_PUBLIC_ORIGIN the whole app lives under it; anything else on the host is a 404.
 const root = base ? new Hono().route(base, app) : app
 
-console.log(`owners: env credentials → ${cfg.defaultOwner ?? "(none)"}; ${cfg.oidc.openSignup ? "open signup" : `allowed subjects: ${cfg.oidc.allowedSubjects.length}`}; blocked subjects: ${cfg.oidc.blockedSubjects.length}; agent routes ${cfg.agentRoutes}`)
+console.log(`owners: env credentials → ${cfg.defaultOwner ?? "(none)"}; ${cfg.oidc.openSignup ? "open signup" : `allowed subjects: ${cfg.oidc.allowedSubjects.length}`}; blocked subjects: ${cfg.oidc.blockedSubjects.length}; verified e-mail ${cfg.oidc.requireVerifiedEmail ? "required" : "not required"}; agent routes ${cfg.agentRoutes}`)
 if (cfg.oidc.openSignup) for (const h of cfg.webhooks) if (!h.origins) console.log(`webhooks: ${h.id} has no origins; with open sign-up it only receives ${cfg.defaultOwner ? "the default owner's" : "unowned"} requests`)
 const limits = [["max people", cfg.maxPeople], ["new people/day", cfg.newPeoplePerDay], ["new people/address/day", cfg.newPeoplePerIpPerDay], ["requests/person/hour", cfg.personRequestsPerHour], ["retention days", cfg.retentionDays]].filter(([, v]) => v)
 if (limits.length) console.log(`limits: ${limits.map(([k, v]) => `${k} ${v}`).join("; ")}`)

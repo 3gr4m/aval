@@ -77,7 +77,9 @@ unless set: a cap on people and on new people per day and per network, requests 
 hour, agent keys per person, a retention period for finished requests, your Terms and Privacy
 Policy pages (shown on the sign-in screen), and `person.created` / `person.deleted` webhooks so
 your identity provider can follow sign-ups and account deletions
-([docs/config.md](docs/config.md#opening-sign-up)).
+([docs/config.md](docs/config.md#opening-sign-up)). Open sign-up also requires a verified e-mail
+at sign-in by default (`AVAL_REQUIRE_VERIFIED_EMAIL`,
+[docs/config.md](docs/config.md#verified-e-mail)).
 
 A Docker Swarm example (stock Node image, the built `dist/` on a host directory, configuration in
 Docker secrets) is in [examples/docker-swarm](examples/docker-swarm).

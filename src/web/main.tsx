@@ -139,10 +139,12 @@ function Enroll({ config, error, onLogin }: { config: Config | null; error: stri
   )
 }
 
+const EMAIL_NOT_VERIFIED = "Your e-mail is not confirmed yet. Confirm it with the link or code the sign-in provider sent you, then sign in again."
+
 function Callback({ config, onDone }: { config: Config; onDone: (msg: string) => void }) {
   const [step, setStep] = useState("Checking the sign-in…")
   const [error, setError] = useState<string | null>(null)
-  const [idToken, setIdToken] = useState<{ idToken: string; nonce: string } | null>(null)
+  const [idToken, setIdToken] = useState<{ idToken: string; nonce: string; accessToken?: string } | null>(null)
   const [enrollOpts, setEnrollOpts] = useState<Options | null>(null)
   // After creating: the signing proof needs its own tap (WebAuthn must be called from a gesture).
   const [created, setCreated] = useState<{ device_token: string; credential_id: string } | null>(null)
@@ -151,7 +153,10 @@ function Callback({ config, onDone }: { config: Config; onDone: (msg: string) =>
     finishLogin(config.oidc.client_id).then(setIdToken).catch((e) => setError(String(e.message ?? e)))
   }, [])
   useEffect(() => {
-    if (idToken) api<Options>("/api/enroll/options", { body: { id_token: idToken.idToken, nonce: idToken.nonce }, auth: false }).then(setEnrollOpts).catch((e) => setError(e instanceof ApiError ? e.message : String(e.message ?? e)))
+    if (idToken)
+      api<Options>("/api/enroll/options", { body: { id_token: idToken.idToken, nonce: idToken.nonce, access_token: idToken.accessToken }, auth: false })
+        .then(setEnrollOpts)
+        .catch((e) => setError(e instanceof ApiError && e.code === "email_not_verified" ? EMAIL_NOT_VERIFIED : e instanceof ApiError ? e.message : String(e.message ?? e)))
   }, [idToken])
   const fail = (e: unknown) => {
     console.error("enrollment", e)

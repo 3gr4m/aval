@@ -35,7 +35,7 @@ export interface Config {
   apns: ApnsConfig | null
   /** App IDs (`TEAMID.bundle.id`) served in the apple-app-site-association (Universal Links + passkeys in the app). */
   appleAppIds: string[]
-  oidc: { issuer: string; clientId: string; allowedSubjects: string[]; maxAgeS: number; openSignup: boolean; extraScopes: string[]; blockedSubjects: string[] }
+  oidc: { issuer: string; clientId: string; allowedSubjects: string[]; maxAgeS: number; openSignup: boolean; requireVerifiedEmail: boolean; extraScopes: string[]; blockedSubjects: string[] }
   clients: Map<string, string>
   /**
    * Owner (OIDC subject) of the `AVAL_CLIENT_SECRET_<NAME>` credentials: AVAL_DEFAULT_OWNER, or the only
@@ -58,8 +58,10 @@ export interface Config {
   /** Calls per minute per address to the routes anyone can call. */
   openRateLimit: number
   maxBodyBytes: number
-  /** Extra CSP connect-src origins for the PWA. */
+  /** Extra CSP connect-src origins for the PWA (AVAL_CSP_CONNECT_SRC). */
   cspConnectSrc: string[]
+  /** Extra CSP script-src origins (AVAL_CSP_SCRIPT_SRC). */
+  cspScriptSrc: string[]
   pushShowTitle: boolean
   webDir: string
   /** Open sign-up limits (all optional; absent = no limit). */
@@ -99,11 +101,38 @@ export const DEFAULT_AGENT_RATE_LIMIT = 120
 /** OAuth scope token (RFC 6749 §3.3): printable ASCII except space, `"` and `\\`. */
 const SCOPE_TOKEN = /^[\x21\x23-\x5b\x5d-\x7e]+$/
 
-/** AVAL_OIDC_EXTRA_SCOPES: space-separated scopes the PWA adds to `openid profile` at sign-in. */
+/** AVAL_OIDC_EXTRA_SCOPES: space-separated scopes the PWA adds to `openid profile email` at sign-in. */
 export function extraScopes(raw: string | undefined): string[] {
   const out = (raw ?? "").split(/\s+/).filter(Boolean)
   for (const s of out) if (!SCOPE_TOKEN.test(s)) throw new Error(`AVAL_OIDC_EXTRA_SCOPES: invalid scope ${JSON.stringify(s)}`)
-  return [...new Set(out)].filter((s) => s !== "openid" && s !== "profile")
+  return [...new Set(out)].filter((s) => s !== "openid" && s !== "profile" && s !== "email")
+}
+
+/** A CSP source this instance accepts: an `https` origin (scheme, host, optional port), host optionally starting with `*.`. */
+const CSP_ORIGIN = /^https:\/\/(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*(:\d{1,5})?$/
+
+/**
+ * AVAL_CSP_SCRIPT_SRC / AVAL_CSP_CONNECT_SRC: extra origins (space- or comma-separated) appended to a
+ * CSP directive. Only `https` origins: no keywords ('unsafe-inline', 'self'…), no schemes alone, no
+ * paths, no wildcard but a leading `*.` label. Anything else stops the server at startup.
+ */
+export function cspSources(name: string, raw: string | undefined): string[] {
+  const out: string[] = []
+  for (const entry of (raw ?? "").split(/[\s,]+/).filter(Boolean)) {
+    const s = entry.replace(/\/$/, "").toLowerCase()
+    if (!CSP_ORIGIN.test(s)) throw new Error(`${name}: ${JSON.stringify(entry)} is not an https origin (https://host[:port], optionally https://*.host)`)
+    if (!out.includes(s)) out.push(s)
+  }
+  return out
+}
+
+/** AVAL_REQUIRE_VERIFIED_EMAIL: explicit true/false, else on exactly when sign-up is open. */
+export function requireVerifiedEmail(raw: string | undefined, openSignup: boolean): boolean {
+  const v = (raw ?? "").trim().toLowerCase()
+  if (v === "") return openSignup
+  if (v === "true" || v === "1") return true
+  if (v === "false" || v === "0") return false
+  throw new Error("AVAL_REQUIRE_VERIFIED_EMAIL must be true or false")
 }
 
 const list = (raw: string | undefined) => (raw ?? "").split(",").map((s) => s.trim()).filter(Boolean)
@@ -142,6 +171,7 @@ export function loadConfig(): Config {
       allowedSubjects,
       maxAgeS: Number(env("AVAL_OIDC_MAX_AGE", "600")),
       openSignup,
+      requireVerifiedEmail: requireVerifiedEmail(process.env.AVAL_REQUIRE_VERIFIED_EMAIL, openSignup),
       extraScopes: extraScopes(process.env.AVAL_OIDC_EXTRA_SCOPES),
       blockedSubjects: list(process.env.AVAL_BLOCKED_SUBJECTS),
     },
@@ -163,7 +193,8 @@ export function loadConfig(): Config {
     clientIpHeader: process.env.AVAL_CLIENT_IP_HEADER?.trim().toLowerCase() || undefined,
     openRateLimit: positiveInt("AVAL_OPEN_RATE_LIMIT", DEFAULT_OPEN_RATE_LIMIT),
     maxBodyBytes: positiveInt("AVAL_MAX_BODY_BYTES", DEFAULT_MAX_BODY_BYTES),
-    cspConnectSrc: (process.env.AVAL_CSP_CONNECT_SRC ?? "").split(/[\s,]+/).map((s) => s.trim()).filter(Boolean),
+    cspConnectSrc: cspSources("AVAL_CSP_CONNECT_SRC", process.env.AVAL_CSP_CONNECT_SRC),
+    cspScriptSrc: cspSources("AVAL_CSP_SCRIPT_SRC", process.env.AVAL_CSP_SCRIPT_SRC),
     pushShowTitle: process.env.AVAL_PUSH_SHOW_TITLE !== "0" && process.env.AVAL_PUSH_SHOW_TITLE !== "false",
     webDir: env("AVAL_WEB_DIR", new URL("./web", import.meta.url).pathname),
     maxPeople: optionalPositiveInt("AVAL_MAX_PEOPLE"),

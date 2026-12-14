@@ -329,7 +329,7 @@ describe("person webhook events", () => {
 describe("extra OIDC scopes", () => {
   it("AVAL_OIDC_EXTRA_SCOPES is parsed, validated and served in /api/config", async () => {
     expect(extraScopes(undefined)).toEqual([])
-    expect(extraScopes("  urn:example:org:id:123   email openid ")).toEqual(["urn:example:org:id:123", "email"])
+    expect(extraScopes("  urn:example:org:id:123   email openid profile offline_access ")).toEqual(["urn:example:org:id:123", "offline_access"])
     expect(() => extraScopes('a"b')).toThrow(/invalid scope/)
     expect(() => extraScopes("a\\b")).toThrow(/invalid scope/)
     const w = await world({ oidc: { issuer: "https://z", clientId: "c", extraScopes: ["urn:example:org:id:123"] } })
