@@ -14,7 +14,7 @@ interface Pending {
   createdAt: number
 }
 
-/** `extraScopes`: the instance's AVAL_OIDC_EXTRA_SCOPES, added to `openid profile`. */
+/** `extraScopes`: the instance's AVAL_OIDC_EXTRA_SCOPES, added to `openid profile email` (`email` brings `email_verified`). */
 export async function startLogin(issuer: string, clientId: string, extraScopes: string[] = []): Promise<never> {
   const doc = await (await fetch(`${issuer}/.well-known/openid-configuration`, { signal: AbortSignal.timeout(10_000) })).json()
   const p: Pending = {
@@ -28,7 +28,7 @@ export async function startLogin(issuer: string, clientId: string, extraScopes: 
     client_id: clientId,
     redirect_uri: `${location.origin}${href("/signin")}`,
     response_type: "code",
-    scope: ["openid", "profile", ...extraScopes].join(" "),
+    scope: [...new Set(["openid", "profile", "email", ...extraScopes])].join(" "),
     state: p.state,
     nonce: p.nonce,
     code_challenge: b64url(await sha256(p.verifier)),
@@ -39,8 +39,12 @@ export async function startLogin(issuer: string, clientId: string, extraScopes: 
   return new Promise<never>(() => {})
 }
 
-/** Exchanges the code for the id_token (with this sign-in's nonce, which the server checks). Throws with a readable message if anything does not match. */
-export async function finishLogin(clientId: string): Promise<{ idToken: string; nonce: string }> {
+/**
+ * Exchanges the code for the id_token (with this sign-in's nonce, which the server checks). The access
+ * token goes along only so the server can read `email_verified` from userinfo when the id_token lacks it.
+ * Throws with a readable message if anything does not match.
+ */
+export async function finishLogin(clientId: string): Promise<{ idToken: string; nonce: string; accessToken?: string }> {
   const params = new URLSearchParams(location.search)
   const raw = sessionStorage.getItem(OIDC_KEY)
   sessionStorage.removeItem(OIDC_KEY)
@@ -56,5 +60,5 @@ export async function finishLogin(clientId: string): Promise<{ idToken: string; 
   })
   const data = await res.json()
   if (!res.ok || !data.id_token) throw new Error(`the sign-in provider did not return an id_token (${data.error ?? res.status})`)
-  return { idToken: data.id_token as string, nonce: p.nonce }
+  return { idToken: data.id_token as string, nonce: p.nonce, accessToken: typeof data.access_token === "string" ? data.access_token : undefined }
 }

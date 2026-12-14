@@ -24,7 +24,7 @@ local setup see [examples/docker-compose.yml](../examples/docker-compose.yml).
 |---|---|---|
 | `AVAL_RP_ID` | host of `AVAL_PUBLIC_ORIGIN` | WebAuthn RP ID (never includes the path). Changing it invalidates the enrolled passkeys. |
 | `AVAL_OIDC_MAX_AGE` | `600` | Maximum age (s) of the id_token at enrollment. |
-| `AVAL_OIDC_EXTRA_SCOPES` | — | Extra scopes (space-separated) the PWA asks for at sign-in, after `openid profile`; served in `GET /api/config` as `oidc.extra_scopes`. Use it for provider-specific scopes, e.g. a provider's organization scope, so a new e-mail lands on that organization's sign-up (and its login policy) instead of the provider's default. |
+| `AVAL_OIDC_EXTRA_SCOPES` | — | Extra scopes (space-separated) the PWA asks for at sign-in, after `openid profile email`; served in `GET /api/config` as `oidc.extra_scopes`. Use it for provider-specific scopes, e.g. a provider's organization scope, so a new e-mail lands on that organization's sign-up (and its login policy) instead of the provider's default. |
 | `AVAL_VAPID_PUBLIC_KEY` / `AVAL_VAPID_PRIVATE_KEY` | — | Web Push. Without them there is no Web Push. Changing them invalidates the subscriptions (the device turns notifications on again in Settings). |
 | `AVAL_APNS_KEY` / `AVAL_APNS_KEY_ID` / `AVAL_APNS_TEAM_ID` / `AVAL_APNS_TOPIC` | — | Native push (APNs) for the iOS app: the Apple team's `.p8` key (PEM; a literal `\n` becomes a line break), key id, team id and the app's bundle ID. Without them, Web Push only. The app sends its token after login; each token records whether it is sandbox (development build) or production. |
 | `AVAL_APPLE_APP_IDS` | — | App IDs (`TEAMID.bundle.id`, comma-separated) served at `/.well-known/apple-app-site-association`: Universal Links (`/d/<id>` opens in the app) and passkeys of the same RP ID inside the app. Empty = 404. The edge must serve this route with a direct 200 (no redirect or login). Only without a path in `AVAL_PUBLIC_ORIGIN`; under a path the host operator serves it (see below). |
@@ -37,9 +37,11 @@ local setup see [examples/docker-compose.yml](../examples/docker-compose.yml).
 | `AVAL_CLIENT_IP_HEADER` | — (socket address) | Request header holding the client address, used by the per-address limits below. It must be a header your edge **sets and overwrites** (a client-supplied value would let anyone pick an address): behind a CDN that sets it, e.g. `cf-connecting-ip`; behind a proxy that overwrites it, `x-real-ip`. For a comma-separated header the first entry counts, which is only safe if the edge replaces the whole header. Without it, the TCP peer is used (behind a proxy that is the proxy itself, so every client shares one budget). |
 | `AVAL_OPEN_RATE_LIMIT` | `30` | Calls per minute per client address to the routes anyone can call that create tickets: `POST /api/login/options`, `/api/enroll/options`, `/api/watch/enroll/start`; the routes that consume them (`/api/login/verify`, `/api/enroll/verify`, `/api/watch/enroll/poll`) get four times as much. Over it: `429 slow_down` with `Retry-After`. In memory, per process. An IPv6 client counts as its /64 (here and in every per-address limit). Watch pairing codes typed in the PWA are limited to this rate per person and per address. Live watch enrollments are also capped at 3 per address (200 in all). Expired login/enrollment tickets and watch enrollments are purged on those routes and every 10 minutes. |
 | `AVAL_MAX_BODY_BYTES` | `262144` (256 KiB) | Largest request body on every route (`/api/*`, `/v2/*`, `/mcp`, `/rs/*`); larger is `413 payload_too_large` before the body is read. Keep a matching limit at the edge. |
-| `AVAL_CSP_CONNECT_SRC` | — | Extra origins (space- or comma-separated) the PWA may `fetch`, added to the `Content-Security-Policy` `connect-src` (which already has the instance and the origin of `AVAL_OIDC_ISSUER`). Needed when the provider's token endpoint is on another origin than the issuer. |
+| `AVAL_CSP_CONNECT_SRC` | — | Extra origins (space- or comma-separated) the PWA may `fetch`, added to the `Content-Security-Policy` `connect-src` (which already has the instance and the origin of `AVAL_OIDC_ISSUER`). Needed when the provider's token endpoint is on another origin than the issuer, or when your edge injects a script that reports somewhere. Same rules as `AVAL_CSP_SCRIPT_SRC`. |
+| `AVAL_CSP_SCRIPT_SRC` | — | Extra origins (space- or comma-separated) scripts may load from, added to `script-src` (which is otherwise `'self'` only). For a script your edge injects into the PWA, e.g. a CDN's analytics beacon. Each entry must be an `https` origin (`https://host` or `https://host:port`, the host optionally starting with `*.`): no keywords such as `'unsafe-inline'`, no paths, no other wildcards. Anything else stops the server at startup. See [Extra CSP sources](#extra-csp-sources). |
 | `AVAL_DEFAULT_OWNER` | the only subject of `AVAL_ALLOWED_SUBJECTS` | OIDC `sub` that owns the `AVAL_CLIENT_SECRET_<NAME>` credentials (requests they open, receipts resource servers consume) and the rows from before ownership existed. Required when there are env credentials and `AVAL_ALLOWED_SUBJECTS` does not have exactly one subject (the server refuses to start otherwise). |
 | `AVAL_OPEN_SIGNUP` | — | `true` lets any subject of `AVAL_OIDC_ISSUER` sign in and create a signing passkey (a hosted service). `AVAL_ALLOWED_SUBJECTS` is then not checked. |
+| `AVAL_REQUIRE_VERIFIED_EMAIL` | `true` with `AVAL_OPEN_SIGNUP=true`, else `false` | `true` refuses a sign-in whose e-mail the provider does not report as verified (`email_verified` is `false` or absent): `403 email_not_verified`, before any person or device exists, and the PWA asks the person to confirm their e-mail with the link or code the provider sent, then sign in again. The claim is read from the id_token; when the id_token lacks it, from the provider's userinfo endpoint (with the access token of the same sign-in, and only for the same `sub`). `false` turns the check off; an explicit value overrides the default either way. Passkey login of an existing device is not affected (it never asks the provider). See [Verified e-mail](#verified-e-mail). |
 | `AVAL_BLOCKED_SUBJECTS` | — | `sub` values (comma-separated) the operator has stopped, with or without `AVAL_OPEN_SIGNUP`: refused at enrollment, passkey login, on every call with one of their device tokens (`403 subject_not_allowed`) and on every agent call with their keys (or, for `AVAL_DEFAULT_OWNER`, with the env credentials). Their rows stay until they delete the account. Disabling the account at the identity provider alone is not enough: passkey login never asks the provider. |
 | `AVAL_AGENT_ROUTES` | `internal` | `public` also serves `/v2/*` and `/mcp` on the public host, with the limits of `AVAL_AGENT_RATE_LIMIT` and `AVAL_MAX_BODY_BYTES`. `/rs/*` stays on the internal hosts. Calls on the internal hosts are not rate limited. |
 | `AVAL_AGENT_RATE_LIMIT` | `120` | With `AVAL_AGENT_ROUTES=public`: calls per minute per client address (see `AVAL_CLIENT_IP_HEADER`) and per credential on the public host. Over it: `429 slow_down` with `Retry-After`. In memory, per process. |
@@ -128,6 +130,36 @@ The per-address limits (`AVAL_OPEN_RATE_LIMIT`, `AVAL_NEW_PEOPLE_PER_IP_PER_DAY`
 routes) need `AVAL_CLIENT_IP_HEADER` behind a proxy; without it every client shares the proxy's
 address.
 
+### Verified e-mail
+
+With open sign-up, an account the provider has not verified could be anyone's address. So with
+`AVAL_OPEN_SIGNUP=true` the instance requires a verified e-mail by default
+(`AVAL_REQUIRE_VERIFIED_EMAIL`, set it to `false` to opt out, or to `true` on a closed instance).
+The PWA always asks for the `email` scope (with `openid profile` and `AVAL_OIDC_EXTRA_SCOPES`) so the
+provider can send `email_verified`. Aval reads it from the id_token and, when the provider leaves it
+out of the id_token, from userinfo. If the provider never reports it, every sign-in is refused: make
+sure it does (some providers only include profile and e-mail claims in the id_token when told to, or
+only in userinfo; both work).
+
+A refused sign-in answers `403 email_not_verified` on `POST /api/enroll/options`. No enrollment
+ticket, person, device or sign-up count is created, so the person simply confirms the e-mail and
+signs in again. People who already have a device keep using it and its passkey login.
+
+### Extra CSP sources
+
+The server sends a strict `Content-Security-Policy`: scripts from the instance only, `fetch` to the
+instance and the OIDC issuer. If your edge injects something into the PWA, such as a CDN's
+analytics beacon, add its origins instead of loosening the policy. For example, for a beacon loaded
+from one origin that reports to another:
+
+```sh
+AVAL_CSP_SCRIPT_SRC=https://static.cloudflareinsights.com
+AVAL_CSP_CONNECT_SRC=https://cloudflareinsights.com
+```
+
+Only `https` origins are accepted (a leading `*.` is the only wildcard); a keyword, a path or a
+plain `http` origin is a startup error.
+
 **Stopping a person.** Add their `sub` to `AVAL_BLOCKED_SUBJECTS` and restart: their devices,
 passkey logins and agent keys stop at once (`403 subject_not_allowed`) and they cannot enroll
 again. Disabling the account at the identity provider is not enough on its own, because passkey
@@ -147,8 +179,11 @@ your receivers keep.
    (lower than the default 20) and `AVAL_RETENTION_DAYS`. With APNs, consider
    `AVAL_PUSH_SHOW_TITLE=0`.
 2. Identity provider: require e-mail verification and turn on its bot protection for
-   self-registration; every account there can become an Aval person. If the provider needs a scope
-   to route new accounts to the right organization, set `AVAL_OIDC_EXTRA_SCOPES`.
+   self-registration; every account there can become an Aval person. Keep
+   `AVAL_REQUIRE_VERIFIED_EMAIL` on (the default with open sign-up) and check that the provider
+   reports `email_verified` in the id_token or userinfo ([Verified e-mail](#verified-e-mail)). If
+   the provider needs a scope to route new accounts to the right organization, set
+   `AVAL_OIDC_EXTRA_SCOPES`.
 3. Edge: set `AVAL_CLIENT_IP_HEADER` to a header the edge overwrites, make the origin reachable only
    through the edge, and add edge rate limits on `/api/login/*`, `/api/enroll/*`,
    `/api/watch/enroll/*`, `/v2/*` and `/mcp` (Aval's own limits are in memory, per process, so they

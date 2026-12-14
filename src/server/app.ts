@@ -31,7 +31,7 @@ import { basePathOf, logEvent, originOf, randomToken, readBody, safeEqual, sha25
 import { mountWeb } from "./web.js"
 import { randomInt } from "node:crypto"
 import { audienceOf, failureDismissed, pendingRetry, toView, type DecisionRow } from "./views.js"
-import { IdentityError, type IdentityVerifier } from "./identity.js"
+import { EmailNotVerifiedError, IdentityError, type IdentityVerifier } from "./identity.js"
 import type { Emitter } from "./webhooks.js"
 import { mountPages, pagesPresent } from "./pages.js"
 import { parseWatchKey, publicKeySha256, verifyWatchSig, WatchKeyError } from "./watch.js"
@@ -50,7 +50,7 @@ export interface AppConfig {
   rpId: string
   internalHosts: string[]
   clients: Map<string, string>
-  /** `extraScopes` (AVAL_OIDC_EXTRA_SCOPES): added by the PWA to `openid profile` at sign-in. */
+  /** `extraScopes` (AVAL_OIDC_EXTRA_SCOPES): added by the PWA to `openid profile email` at sign-in. */
   oidc: { issuer: string; clientId: string; extraScopes?: string[] }
   vapidPublicKey: string | null
   /** Instance with native push (APNs) configured. */
@@ -77,6 +77,8 @@ export interface AppConfig {
   maxBodyBytes?: number
   /** Extra origins the PWA may fetch (CSP connect-src), besides itself and the OIDC issuer. */
   cspConnectSrc?: string[]
+  /** Extra origins scripts may load from (CSP script-src), besides the instance itself. */
+  cspScriptSrc?: string[]
   /** Concurrent long-poll holds per requester credential (beyond that, answers at once). */
   maxHoldsPerClient?: number
   /** Push bodies carry the request title (AVAL_PUSH_SHOW_TITLE, default true). */
@@ -186,19 +188,21 @@ function hostOf(c: Context): string {
 /**
  * Security headers on every response. The PWA has no inline script; styles may be inline (Preact
  * style attributes). It fetches itself and the OIDC issuer (discovery and token endpoint), plus any
- * extra origin configured. Nothing may frame it.
+ * extra origin configured (AVAL_CSP_CONNECT_SRC / AVAL_CSP_SCRIPT_SRC, e.g. a beacon the edge
+ * injects). Nothing may frame it.
  */
-function securityHeaders(cfg: Pick<AppConfig, "oidc" | "cspConnectSrc">): MiddlewareHandler {
+function securityHeaders(cfg: Pick<AppConfig, "oidc" | "cspConnectSrc" | "cspScriptSrc">): MiddlewareHandler {
   let issuer = ""
   try {
     issuer = new URL(cfg.oidc.issuer).origin
   } catch {
     issuer = ""
   }
-  const connect = ["'self'", issuer, ...(cfg.cspConnectSrc ?? [])].filter(Boolean).join(" ")
+  const connect = [...new Set(["'self'", issuer, ...(cfg.cspConnectSrc ?? [])].filter(Boolean))].join(" ")
+  const script = [...new Set(["'self'", ...(cfg.cspScriptSrc ?? [])])].join(" ")
   const csp = [
     "default-src 'self'",
-    "script-src 'self'",
+    `script-src ${script}`,
     "style-src 'self' 'unsafe-inline'",
     "img-src 'self' data:",
     `connect-src ${connect}`,
@@ -522,8 +526,10 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
     const body = await readBody(c)
     let who
     try {
-      who = await identity.verify(String(body.id_token ?? ""), typeof body.nonce === "string" ? body.nonce : "")
+      who = await identity.verify(String(body.id_token ?? ""), typeof body.nonce === "string" ? body.nonce : "", typeof body.access_token === "string" ? body.access_token : undefined)
     } catch (err) {
+      // Before any ticket: no person and no device exist for this sign-in.
+      if (err instanceof EmailNotVerifiedError) return c.json({ error: "email_not_verified", error_description: err.message }, 403)
       if (err instanceof IdentityError) return c.json({ error: "unauthorized", error_description: err.message }, 401)
       throw err
     }
