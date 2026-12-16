@@ -4,12 +4,14 @@ title = "aval"
 [extend]
 useDefault = true
 
+# Allowlist values, not files: a real secret added anywhere (test files included) is still caught.
 [[allowlists]]
-description = "Fixed P-256 test key used only to produce the cross-language watch fixtures, and the public vectors derived from it"
-paths = [
-  '''^test/fixtures\.test\.ts$''',
-  '''^apple/AvalKit/Tests/AvalKitTests/Fixtures/core\.json$''',  # private repo only
-]
+description = "Fixed P-256 test key used only to produce the cross-language watch fixtures (test/fixtures.test.ts)"
+stopwords = ['''iV2HiXIOcWK3zw_8x2uBUosGXl5uSJmQm46tAILneNo''']
+
+[[allowlists]]
+description = "Public vectors derived from that test key (private repo only)"
+paths = ['''^apple/AvalKit/Tests/AvalKitTests/Fixtures/core\.json$''']
 
 [[allowlists]]
 description = "Local build output and dependencies"
