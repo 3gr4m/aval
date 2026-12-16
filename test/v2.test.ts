@@ -777,7 +777,9 @@ describe("v2: standing approval", () => {
 describe("callback connection pinning", () => {
   it("refuses at connect time a hostname that resolves to a private address (DNS rebinding)", async () => {
     const { pinnedPost } = await import("../src/server/callbacks.js")
-    await expect(pinnedPost(false)("http://localhost:9/x", { method: "POST", body: "{}" })).rejects.toThrow(/private address/)
+    // localhost is not in DNS (only in /etc/hosts, which callbacks never read): no connection either way.
+    // A public name answering a private address is refused by the same lookup (callback-dns.test.ts).
+    await expect(pinnedPost(false)("http://localhost:9/x", { method: "POST", body: "{}" })).rejects.toThrow(/private address|ENOTFOUND/)
   })
 })
 

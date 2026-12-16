@@ -8,8 +8,8 @@
 // SSRF guard: by default only `https` URLs whose host resolves to public addresses. Checked when the
 // request is created and again before every attempt (DNS may change). Self-hosted setups that call
 // back into a private network turn it off with AVAL_CALLBACK_ALLOW_PRIVATE=1 (then http is allowed too).
-import { lookup as dnsLookup } from "node:dns"
-import { lookup } from "node:dns/promises"
+import { lookup as dnsLookup, type LookupAddress, type LookupOptions } from "node:dns"
+import { Resolver as DnsResolver } from "node:dns/promises"
 import { request as httpsRequest } from "node:https"
 import { request as httpRequest } from "node:http"
 import { BlockList, isIP } from "node:net"
@@ -43,7 +43,66 @@ export function isPrivateAddress(ip: string): boolean {
 }
 
 type Resolver = (host: string) => Promise<string[]>
-const dnsResolve: Resolver = async (host) => (await lookup(host, { all: true, verbatim: true })).map((a) => a.address)
+
+/** Per DNS query: an answer that takes longer fails (2 tries per name server). */
+export const DNS_TIMEOUT_MS = 2_000
+
+/**
+ * Callback hosts are resolved with DNS queries (c-ares: asynchronous, with a timeout), never with
+ * getaddrinfo (`dns.lookup`): that one runs on the small libuv thread pool with no timeout, so a few
+ * slow names would hold every thread and stall the file system and crypto work of the whole server.
+ */
+export const callbackResolver = new DnsResolver({ timeout: DNS_TIMEOUT_MS, tries: 2 })
+const NO_SUCH_NAME = new Set(["ENOTFOUND", "ENODATA"])
+
+/** The A and AAAA addresses of `host`; fails when it has none or a query fails (timeout included). */
+export async function resolveHost(host: string, r: Pick<DnsResolver, "resolve4" | "resolve6"> = callbackResolver): Promise<LookupAddress[]> {
+  const [v4, v6] = await Promise.allSettled([r.resolve4(host), r.resolve6(host)])
+  const out: LookupAddress[] = [
+    ...(v4.status === "fulfilled" ? v4.value.map((address) => ({ address, family: 4 })) : []),
+    ...(v6.status === "fulfilled" ? v6.value.map((address) => ({ address, family: 6 })) : []),
+  ]
+  if (out.length) return out
+  const errs = [v4, v6].flatMap((x) => (x.status === "rejected" ? [x.reason as NodeJS.ErrnoException] : []))
+  const err = errs.find((e) => !NO_SUCH_NAME.has(String(e.code))) ?? errs[0] ?? Object.assign(new Error(`${host} has no address`), { code: "ENODATA" })
+  throw err
+}
+
+/**
+ * Resolution for the private-network setup (AVAL_CALLBACK_ALLOW_PRIVATE=1): DNS queries first; only a
+ * name DNS definitely does not know (e.g. one from /etc/hosts) falls back to the system resolver.
+ */
+async function resolveAllowingPrivate(host: string): Promise<LookupAddress[]> {
+  try {
+    return await resolveHost(host)
+  } catch (err) {
+    if (!NO_SUCH_NAME.has(String((err as NodeJS.ErrnoException).code))) throw err
+    return new Promise((ok, fail) => dnsLookup(host, { all: true, verbatim: true }, (e, a) => (e ? fail(e) : ok(a))))
+  }
+}
+
+const dnsResolve: Resolver = async (host) => (await resolveHost(host)).map((a) => a.address)
+
+/**
+ * The `lookup` of a pinned connection: resolves as above and refuses private addresses (unless
+ * allowed). Answers both shapes Node asks for (`all` is set when it tries several addresses).
+ */
+export function pinnedLookup(allowPrivate: boolean, resolve: (host: string) => Promise<LookupAddress[]> = allowPrivate ? resolveAllowingPrivate : resolveHost) {
+  return (host: string, options: LookupOptions, cb: (err: Error | null, address: string | LookupAddress[], family?: number) => void) => {
+    resolve(host).then(
+      (found) => {
+        const fam = options.family === 4 || options.family === 6 ? options.family : options.family === "IPv4" ? 4 : options.family === "IPv6" ? 6 : 0
+        const list = fam ? found.filter((a) => a.family === fam) : found
+        if (!list.length) return cb(Object.assign(new Error(`${host} has no address of the requested family`), { code: "ENOTFOUND" }), "", 0)
+        const bad = allowPrivate ? undefined : list.find((a) => isPrivateAddress(a.address))
+        if (bad) return cb(new Error(`resolved to a private address (${bad.address})`), "", 0)
+        if (options.all) cb(null, list)
+        else cb(null, list[0]!.address, list[0]!.family)
+      },
+      (err: Error) => cb(err, "", 0),
+    )
+  }
+}
 
 /**
  * POST pinned to the checked addresses: the socket connects through a `lookup` that refuses private
@@ -59,11 +118,7 @@ export function pinnedPost(allowPrivate: boolean): typeof fetch {
       const req = (url.protocol === "https:" ? httpsRequest : httpRequest)(url, {
         method: "POST",
         headers: { ...headers, "content-length": Buffer.byteLength(body) },
-        lookup: (host, options, cb) =>
-          dnsLookup(host, { ...options, all: false, verbatim: true }, (err, address, family) => {
-            if (!err && !allowPrivate && isPrivateAddress(address as string)) return cb(new Error(`resolved to a private address (${address})`), "", 0)
-            cb(err, address as string, family as number)
-          }),
+        lookup: pinnedLookup(allowPrivate) as never,
         signal: init?.signal ?? undefined,
       }, (res) => {
         res.resume()
