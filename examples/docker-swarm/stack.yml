@@ -54,6 +54,7 @@ services:
     environment:
       NODE_ENV: production
       PORT: "8080"
+      AVAL_INTERNAL_PORT: "8081"
     volumes:
       - type: bind
         source: /srv/aval/app
@@ -79,9 +80,10 @@ services:
       timeout: 5s
       start_period: 20s
       retries: 3
-    # Route the public host (aval.example.com) and an internal-only host (e.g. aval.internal.example)
-    # to port 8080 in your reverse proxy. The internal host must be listed in AVAL_INTERNAL_HOSTS and
-    # must not be reachable from the internet.
+    # Route the public host (aval.example.com) to port 8080 and an internal-only host (e.g.
+    # aval.internal.example, listed in AVAL_INTERNAL_HOSTS) to port 8081 in your reverse proxy. The
+    # internal routes (/v2, /mcp, /rs) only answer on 8081, so a forged Host on the public side gets 404.
+    # Port 8081 must not be reachable from the internet.
     deploy:
       replicas: 2
       update_config:

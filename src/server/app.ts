@@ -49,6 +49,13 @@ export interface AppConfig {
   publicOrigin: string
   rpId: string
   internalHosts: string[]
+  /**
+   * Set when the server listens on a separate internal port (AVAL_INTERNAL_PORT): the internal routes
+   * (/rs/*, and the agent routes when they are internal) answer only on that listener, which marks its
+   * requests with `env.avalInternal`. The Host header no longer decides. Unset: decided by Host
+   * (`internalHosts`), which only holds when the edge never forwards a client's Host to the instance.
+   */
+  internalListener?: boolean
   clients: Map<string, string>
   /** `extraScopes` (AVAL_OIDC_EXTRA_SCOPES): added by the PWA to `openid profile email` at sign-in. */
   oidc: { issuer: string; clientId: string; extraScopes?: string[] }
@@ -187,6 +194,11 @@ async function retireExtraDevices(q: Db["query"], subject: string): Promise<void
 const MAX_AGENT_KEYS = 20
 const AGENT_KEY_NAME = /^[a-z0-9][a-z0-9-]{0,39}$/
 
+/** Did this request come in on the internal listener (see AppConfig.internalListener)? */
+function onInternalListener(c: Context): boolean {
+  return (c.env as { avalInternal?: unknown } | undefined)?.avalInternal === true
+}
+
 function hostOf(c: Context): string {
   // Only the Host header (the reverse proxy preserves it). Not X-Forwarded-Host: a client coming through a CDN could forge it.
   return (c.req.header("host") ?? "").trim().replace(/:\d+$/, "").toLowerCase()
@@ -319,6 +331,7 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
   // env one (`clients`, owned by the default owner) or one a person created in the PWA (`avk_…`,
   // owned by that person). The v1 routes (/agent/*, CIBA) are gone: nothing is mounted there, so
   // they answer 404.
+  const isInternal = (c: Context) => (cfg.internalListener ? onInternalListener(c) : cfg.internalHosts.includes(hostOf(c)))
   const agentLimit = cfg.agentRateLimit ?? 120
   const agentIpLimiter = new RateLimiter(agentLimit)
   const agentKeyLimiter = new RateLimiter(agentLimit)
@@ -327,7 +340,7 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
     return c.json({ error: "slow_down", error_description: "too many calls; wait a moment" }, 429)
   }
   const agentAuth: MiddlewareHandler<{ Variables: Vars }> = async (c, next) => {
-    const internal = cfg.internalHosts.includes(hostOf(c))
+    const internal = isInternal(c)
     if (!internal && cfg.agentRoutes !== "public") return c.json({ error: "not_found" }, 404)
     if (!internal) {
       const wait = agentIpLimiter.hit(clientAddress(c, cfg.clientIpHeader))
@@ -375,7 +388,7 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
   // credential). The agent presents the receipt; the resource server asks here for the
   // confirmation and the single use.
   app.use("/rs/*", async (c, next) => {
-    if (!cfg.internalHosts.includes(hostOf(c))) return c.json({ error: "not_found" }, 404)
+    if (!isInternal(c)) return c.json({ error: "not_found" }, 404)
     const auth = c.req.header("authorization") ?? ""
     const secret = auth.startsWith("Bearer ") ? auth.slice(7).trim() : ""
     let client: string | null = null
