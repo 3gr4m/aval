@@ -182,6 +182,89 @@ describe("OIDC nonce issued by the server (F-4dab902a98)", () => {
   })
 })
 
+describe("existing signing passkey at sign-in", () => {
+  /** Signs `sub` in and enrolls a new passkey with `authn`; returns the enrollment answer. */
+  const enroll = async (w: Awaited<ReturnType<typeof world>>, sub: string, authn: SoftAuthenticator) => {
+    const o = await w.signin(sub)
+    expect(o.status, JSON.stringify(o.body)).toBe(200)
+    const v = await w.post("/api/enroll/verify", { ticket: o.body.ticket, response: authn.create(o.body.options.challenge), device_name: "first" })
+    expect(v.status, JSON.stringify(v.body)).toBe(200)
+    return v.body
+  }
+
+  it("a person without a passkey gets no existing option", async () => {
+    const w = await world({})
+    const o = await w.signin("carol")
+    expect(o.status, JSON.stringify(o.body)).toBe(200)
+    expect(o.body.existing).toBeNull()
+    expect(await w.count("enroll_tickets")).toBe(1)
+  })
+
+  it("signing in again offers the account's passkey, and one assertion with it enrolls the device", async () => {
+    const w = await world({})
+    const authn = new SoftAuthenticator(RP, ORIGIN)
+    const first = await enroll(w, "carol", authn)
+    const o = await w.signin("carol")
+    expect(o.status, JSON.stringify(o.body)).toBe(200)
+    expect(o.body.existing.options.allowCredentials.map((c: { id: string }) => c.id)).toEqual([authn.id])
+    expect(o.body.existing.options.userVerification).toBe("required")
+    const v = await w.post("/api/login/verify", { ticket: o.body.existing.ticket, response: authn.get(o.body.existing.options.challenge), device_name: "second" })
+    expect(v.status, JSON.stringify(v.body)).toBe(200)
+    expect(v.body.credential_id).toBe(authn.id)
+    expect(v.body.device_token).not.toBe(first.device_token)
+    const dev = (await w.db.query<{ subject: string; name: string }>("SELECT subject, name FROM devices WHERE id = $1", [v.body.device_id])).rows[0]
+    expect(dev).toEqual({ subject: "carol", name: "second" })
+    // No new passkey was created.
+    expect(await w.count("credentials")).toBe(1)
+    // The ticket is single use.
+    const again = await w.post("/api/login/verify", { ticket: o.body.existing.ticket, response: authn.get(o.body.existing.options.challenge), device_name: "third" })
+    expect(again.status).toBe(400)
+    expect(again.body.error).toBe("invalid_ticket")
+  })
+
+  it("the sign-in's ticket takes only a passkey of the account that signed in", async () => {
+    const w = await world({})
+    const carol = new SoftAuthenticator(RP, ORIGIN)
+    const mallory = new SoftAuthenticator(RP, ORIGIN)
+    await enroll(w, "carol", carol)
+    await enroll(w, "mallory", mallory)
+    const devices = await w.count("devices")
+    const o = await w.signin("carol")
+    const v = await w.post("/api/login/verify", { ticket: o.body.existing.ticket, response: mallory.get(o.body.existing.options.challenge), device_name: "x" })
+    expect(v.status, JSON.stringify(v.body)).toBe(401)
+    expect(v.body.error_description).toMatch(/another account/)
+    expect(await w.count("devices")).toBe(devices)
+  })
+
+  it("a revoked passkey is neither offered nor accepted", async () => {
+    const w = await world({})
+    const authn = new SoftAuthenticator(RP, ORIGIN)
+    await enroll(w, "carol", authn)
+    const before = await w.signin("carol")
+    await w.db.query("UPDATE credentials SET revoked_at = now() WHERE id = $1", [authn.id])
+    const after = await w.signin("carol")
+    expect(after.status, JSON.stringify(after.body)).toBe(200)
+    expect(after.body.existing).toBeNull()
+    // An option issued before the revocation does not bring it back.
+    const v = await w.post("/api/login/verify", { ticket: before.body.existing.ticket, response: authn.get(before.body.existing.options.challenge), device_name: "x" })
+    expect(v.status, JSON.stringify(v.body)).toBe(401)
+    expect(v.body.error).toBe("unknown_credential")
+  })
+
+  it("a refused sign-in offers nothing", async () => {
+    const w = await world({ requireVerifiedEmail: true })
+    const authn = new SoftAuthenticator(RP, ORIGIN)
+    const o = await w.signin("carol", { email_verified: true })
+    await w.post("/api/enroll/verify", { ticket: o.body.ticket, response: authn.create(o.body.options.challenge), device_name: "first" })
+    const tickets = await w.count("enroll_tickets")
+    const r = await w.signin("carol", { email_verified: false })
+    expect(r.status).toBe(403)
+    expect(r.body.existing).toBeUndefined()
+    // Only the sign-in's own nonce ticket came and went.
+    expect(await w.count("enroll_tickets")).toBe(tickets)
+  })
+})
+
 describe("extra CSP sources", () => {
   it("AVAL_CSP_*_SRC accepts https origins only", () => {
     expect(cspSources("X", undefined)).toEqual([])

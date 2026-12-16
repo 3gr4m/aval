@@ -76,7 +76,9 @@ too. Each notification round sends to people in parallel (bounded), and rounds n
 
 One instance can serve several people. A person is an OIDC subject (`sub`) of `AVAL_OIDC_ISSUER`:
 they sign in with whatever the provider offers (password, passkey…), then create a signing passkey
-on the device. The signing passkey (or an enrolled watch key) is only needed to sign approvals.
+on the device. When the account already has one (synced, or kept after signing out), the device
+uses it instead, with one biometric check. The signing passkey (or an enrolled watch key) is only
+needed to sign approvals.
 
 1. Every request belongs to one person. A request opened with an agent credential belongs to that
    credential's owner; standing approvals, callbacks, webhook deliveries and receipts (`owner` claim)

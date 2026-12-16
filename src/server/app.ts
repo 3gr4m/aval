@@ -16,6 +16,7 @@ import {
   verifyAuthenticationResponse,
   verifyRegistrationResponse,
   type AuthenticationResponseJSON,
+  type AuthenticatorTransport,
   type RegistrationResponseJSON,
 } from "@simplewebauthn/server"
 import { b64url } from "../core/b64.js"
@@ -605,7 +606,25 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
     const ticket = randomToken(18)
     await purgeExpired(db.query)
     await db.query("INSERT INTO enroll_tickets (id, kind, subject, challenge, expires_at) VALUES ($1, 'enroll', $2, $3, now() + interval '5 minutes')", [ticket, who.subject, options.challenge])
-    return c.json({ ticket, options })
+    // A person who already has a signing passkey (synced, or kept after signing out) reuses it: one
+    // biometric check instead of a new passkey. The login ticket is bound to this subject, so
+    // /api/login/verify takes only one of THIS account's passkeys with it. Revoked ones are left out.
+    const known = (await db.query<{ id: string; transports: AuthenticatorTransport[] | null }>(
+      "SELECT id, transports FROM credentials WHERE subject = $1 AND revoked_at IS NULL ORDER BY created_at DESC LIMIT 20",
+      [who.subject],
+    )).rows
+    let existing: { ticket: string; options: unknown } | null = null
+    if (known.length) {
+      const login = await generateAuthenticationOptions({
+        rpID: cfg.rpId,
+        userVerification: "required",
+        allowCredentials: known.map((k) => ({ id: k.id, transports: k.transports ?? undefined })),
+      })
+      const loginTicket = randomToken(18)
+      await db.query("INSERT INTO enroll_tickets (id, kind, subject, challenge, expires_at) VALUES ($1, 'login', $2, $3, now() + interval '5 minutes')", [loginTicket, who.subject, login.challenge])
+      existing = { ticket: loginTicket, options: login }
+    }
+    return c.json({ ticket, options, existing })
   })
 
   app.post("/api/enroll/verify", async (c) => {
@@ -691,11 +710,13 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
 
   app.post("/api/login/verify", async (c) => {
     const body = await readBody(c)
-    const t = await db.query<{ challenge: string }>("DELETE FROM enroll_tickets WHERE id = $1 AND kind = 'login' AND expires_at > now() RETURNING challenge", [String(body.ticket ?? "")])
+    const t = await db.query<{ challenge: string; subject: string }>("DELETE FROM enroll_tickets WHERE id = $1 AND kind = 'login' AND expires_at > now() RETURNING challenge, subject", [String(body.ticket ?? "")])
     if (!t.rows[0]) return c.json({ error: "invalid_ticket", error_description: "login expired; try again" }, 400)
     const response = body.response as AuthenticationResponseJSON
     const cred = (await db.query<{ id: string; subject: string; public_key: Buffer; counter: string; transports: string[] | null }>("SELECT * FROM credentials WHERE id = $1 AND revoked_at IS NULL", [response?.id])).rows[0]
     if (!cred) return c.json({ error: "unknown_credential", error_description: "passkey not enrolled in Aval (or revoked); enroll the device" }, 401)
+    // A ticket from a sign-in (/api/enroll/options) takes only a passkey of the account that signed in.
+    if (t.rows[0].subject && t.rows[0].subject !== cred.subject) return c.json({ error: "unknown_credential", error_description: "this passkey belongs to another account" }, 401)
     if (!subjectAllowed(cred.subject)) return c.json({ error: "subject_not_allowed", error_description: "this account can no longer approve on this instance" }, 403)
     let v
     try {

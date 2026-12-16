@@ -99,27 +99,9 @@ function PageLinks({ config }: { config: Config | null }) {
 }
 const hasPages = (config: Config | null) => !!(config?.pages?.terms || config?.pages?.privacy)
 
-function Enroll({ config, error, onLogin }: { config: Config | null; error: string | null; onLogin: () => void }) {
+function Enroll({ config, error }: { config: Config | null; error: string | null }) {
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState<string | null>(error)
-  const pre = useLoginOptions()
-  const login = async () => {
-    setBusy(true)
-    setErr(null)
-    try {
-      const o = pre ?? (await api<Options>("/api/login/options", { body: {}, auth: false }))
-      const response = await startAuthentication({ optionsJSON: o.options })
-      const name = native() ? `app ${native()!.platform}` : standalone() ? "app" : "browser"
-      const r = await api<{ device_token: string; credential_id: string }>("/api/login/verify", { body: { ticket: o.ticket, response, device_name: name }, auth: false })
-      await kv.set("device_token", r.device_token)
-      await kv.set("credential_id", r.credential_id)
-      onLogin()
-    } catch (e) {
-      console.error("passkey sign-in", e)
-      setErr(authnError(e))
-      setBusy(false)
-    }
-  }
   return (
     <main class="pad">
       <img class="logo-big" src={href("/logo.png")} alt="" />
@@ -131,7 +113,6 @@ function Enroll({ config, error, onLogin }: { config: Config | null; error: stri
         setBusy(true)
         setErr(null)
         try {
-          // The server picks this sign-in's nonce; the ticket brings it back when the id_token arrives.
           const s = await api<{ ticket: string; nonce: string }>("/api/signin/start", { body: {}, auth: false })
           await startLogin(config!.oidc.issuer, config!.oidc.client_id, s, config!.oidc.extra_scopes ?? [])
         } catch (e) {
@@ -139,9 +120,7 @@ function Enroll({ config, error, onLogin }: { config: Config | null; error: stri
           setBusy(false)
         }
       }}>Sign in</button>
-      <p class="small">Sign in with your account, as usual. Then you create a signing passkey on this device: it is only used to sign your approvals, with the device's biometrics.</p>
-      <button disabled={busy} onClick={login}>Use a signing passkey you already created</button>
-      <p class="small">Already set up Aval elsewhere (e.g. the Home Screen app) with a synced passkey? It connects this app or browser with one biometric check.</p>
+      <p class="small">Sign in with your account. Aval signs your approvals with a passkey on this device and its biometrics: the one you already have, or a new one the first time.</p>
       {hasPages(config) && <p class="small legal">By continuing you agree to the <PageLinks config={config} />.</p>}
     </main>
   )
@@ -153,44 +132,74 @@ const EMAIL_NOT_VERIFIED = "Your e-mail is not confirmed yet. Confirm it with th
 const forgetToken = (token: string) =>
   fetch(href("/api/device/forget"), { method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: "{}" }).then(() => {}, () => {})
 
+/** Name of this device in Settings → Devices. */
+const deviceName = () => (native() ? "iPhone (app)" : /iPhone/.test(navigator.userAgent) ? "iPhone" : /Mac/.test(navigator.userAgent) ? "Mac" : "device")
+
+type EnrollOptions = Options & { existing: Options | null }
+
+/**
+ * The account's passkeys as this device's own: a passkey on a phone nearby (hybrid, the QR code)
+ * would sign in, but every approval after it would need that phone again.
+ */
+function onThisDevice(o: Options): Options {
+  const allow = (o.options.allowCredentials ?? []) as { id: string; type: string; transports?: string[] }[]
+  const local = (t?: string[]) => (t?.some((x) => x !== "hybrid") ? t.filter((x) => x !== "hybrid") : t)
+  return { ...o, options: { ...o.options, allowCredentials: allow.map((c) => ({ ...c, transports: local(c.transports) })) } }
+}
+
 function Callback({ config, onDone }: { config: Config; onDone: (msg: string) => void }) {
   const [step, setStep] = useState("Checking the sign-in…")
   const [error, setError] = useState<string | null>(null)
   const [idToken, setIdToken] = useState<{ idToken: string; ticket: string; accessToken?: string } | null>(null)
-  const [enrollOpts, setEnrollOpts] = useState<Options | null>(null)
-  // After creating: the signing proof needs its own tap (WebAuthn must be called from a gesture).
+  const [enrollOpts, setEnrollOpts] = useState<EnrollOptions | null>(null)
+  /** Set when the account's existing passkey was not used here: a new one is created instead. */
+  const [skipped, setSkipped] = useState<string | null>(null)
   const [created, setCreated] = useState<{ device_token: string; credential_id: string } | null>(null)
   const proofOpts = useLoginOptions(!!created)
   useEffect(() => {
     finishLogin(config.oidc.client_id).then(setIdToken).catch((e) => setError(String(e.message ?? e)))
   }, [])
   useEffect(() => {
-    if (idToken)
-      api<Options>("/api/enroll/options", { body: { id_token: idToken.idToken, ticket: idToken.ticket, access_token: idToken.accessToken }, auth: false })
-        .then(setEnrollOpts)
-        .catch((e) => setError(e instanceof ApiError && e.code === "email_not_verified" ? EMAIL_NOT_VERIFIED : e instanceof ApiError ? e.message : String(e.message ?? e)))
+    if (!idToken) return
+    setStep("Checking your account…")
+    api<EnrollOptions>("/api/enroll/options", { body: { id_token: idToken.idToken, ticket: idToken.ticket, access_token: idToken.accessToken }, auth: false })
+      .then((o) => { setEnrollOpts(o); setStep("") })
+      .catch((e) => setError(e instanceof ApiError && e.code === "email_not_verified" ? EMAIL_NOT_VERIFIED : e instanceof ApiError ? e.message : String(e.message ?? e)))
   }, [idToken])
   const fail = (e: unknown) => {
     console.error("enrollment", e)
     setError(e instanceof ApiError ? e.message : authnError(e))
+  }
+  /** The account already has a signing passkey: one biometric check with it, and this device is in. */
+  const useExisting = async () => {
+    if (!enrollOpts?.existing) return
+    const o = onThisDevice(enrollOpts.existing)
+    try {
+      const response = await startAuthentication({ optionsJSON: o.options })
+      const r = await api<{ device_token: string; credential_id: string }>("/api/login/verify", { body: { ticket: o.ticket, response, device_name: deviceName() }, auth: false })
+      await kv.set("device_token", r.device_token)
+      await kv.set("credential_id", r.credential_id)
+      onDone("Signed in.")
+      replace("/")
+    } catch (e) {
+      console.error("existing passkey", e)
+      // The server took the ticket (single use): only a new passkey is left for this sign-in.
+      if (e instanceof ApiError) setEnrollOpts((x) => x && { ...x, existing: null })
+      setSkipped(e instanceof ApiError ? e.message : (e as Error).name === "NotAllowedError" ? "No signing passkey of your account was used on this device." : authnError(e))
+    }
   }
   const create = async () => {
     if (!enrollOpts) return
     try {
       setStep("Creating the signing passkey…")
       const response = await startRegistration({ optionsJSON: enrollOpts.options })
-      const name = native() ? "iPhone (app)" : /iPhone/.test(navigator.userAgent) ? "iPhone" : /Mac/.test(navigator.userAgent) ? "Mac" : "device"
-      const r = await api<{ device_token: string; credential_id: string }>("/api/enroll/verify", { body: { ticket: enrollOpts.ticket, response, device_name: name }, auth: false })
+      const r = await api<{ device_token: string; credential_id: string }>("/api/enroll/verify", { body: { ticket: enrollOpts.ticket, response, device_name: deviceName() }, auth: false })
       setCreated(r)
       setStep("Passkey created. It still needs to be confirmed that it signs correctly.")
     } catch (e) {
       fail(e)
     }
   }
-  // Signing proof: some password managers create the passkey but sign with a different key.
-  // One Face ID now confirms that it signs correctly; if not, undo the enrollment.
-  // Any failure before the device token is stored (proof cancelled or rejected) forgets the
-  // enrolled device, so no active device is left behind whose token nobody kept.
   const prove = async () => {
     if (!created || !proofOpts) return
     let stored = false
@@ -212,6 +221,7 @@ function Callback({ config, onDone }: { config: Config; onDone: (msg: string) =>
       fail(e)
     }
   }
+  const reuse = !!enrollOpts?.existing && skipped === null && !created
   return (
     <main class="pad">
       <h1>Signing passkey</h1>
@@ -220,11 +230,19 @@ function Callback({ config, onDone }: { config: Config; onDone: (msg: string) =>
           <p>Signing passkey created. Confirm that it signs correctly (one more Face ID).</p>
           <button class="primary" disabled={!proofOpts} onClick={prove}>Confirm signing passkey</button>
         </>
-      ) : idToken ? (
+      ) : reuse ? (
         <>
-          <p>You are signed in. Now create your signing passkey on this device (Face ID). Aval uses it only to sign your approvals.</p>
-          <button class="primary" disabled={!enrollOpts} onClick={create}>Create signing passkey</button>
-          <p class="small">{step}</p>
+          <p>You are signed in. Your account already has a signing passkey: confirm with it (Face ID) to use Aval on this device.</p>
+          <button class="primary" onClick={useExisting}>Continue with your passkey</button>
+          <p class="small">No passkey of yours on this device? <button class="link" onClick={() => setSkipped("")}>Create a new one</button></p>
+        </>
+      ) : enrollOpts ? (
+        <>
+          {skipped && <p class="hint">{skipped}</p>}
+          <p>{skipped === null ? "You are signed in. Now create your signing passkey on this device (Face ID). Aval uses it only to sign your approvals." : "Create a new signing passkey on this device (Face ID). Aval uses it only to sign your approvals."}</p>
+          <button class="primary" onClick={create}>Create signing passkey</button>
+          {skipped && enrollOpts.existing && <p class="small"><button class="link" onClick={() => setSkipped(null)}>Try your existing passkey again</button></p>}
+          {step && <p class="small">{step}</p>}
         </>
       ) : <p>{step}</p>}
       {error && <button onClick={() => { history.replaceState(null, "", href("/")); location.reload() }}>Back</button>}
@@ -742,7 +760,7 @@ function App() {
 
   if (path === "/signin" && config) return <Callback config={config} onDone={(m) => { setMsg(m); void kv.get<string>("device_token").then((t) => setToken(t ?? null)).then(sync) }} />
   if (token === undefined) return <main class="pad"><p>…</p></main>
-  if (!token) return <Enroll config={config} error={null} onLogin={() => { void kv.get<string>("device_token").then((t) => setToken(t ?? null)).then(sync) }} />
+  if (!token) return <Enroll config={config} error={null} />
 
   const detailId = /^\/d\/(D-\d+)$/.exec(path)?.[1]
   const detail = detailId ? decisions.find((d) => d.id === detailId) : undefined
