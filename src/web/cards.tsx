@@ -305,7 +305,7 @@ function EmailBody({ a, compact, edits, onEdit }: { a: ActionDetail; compact?: b
             <li key={i}>
               <span class="clip">📎</span>{t.name}
               {t.size !== undefined || t.mime ? <span class="small"> · {[t.size !== undefined ? fmtSize(t.size) : "", t.mime ?? ""].filter(Boolean).join(" · ")}</span> : null}
-              {t.extra && !compact ? <div class="small mono">{JSON.stringify(t.extra)}</div> : null}
+              {t.extra ? <div class="small mono">{JSON.stringify(t.extra)}</div> : null}
             </li>
           ))}
         </ul>
