@@ -311,6 +311,12 @@ CREATE INDEX IF NOT EXISTS decisions_batch ON decisions (batch_id);
 -- starts fresh), and revoking a key ends its standing approvals.
 ALTER TABLE decisions ADD COLUMN IF NOT EXISTS credential_id text;
 ALTER TABLE standing_approvals ADD COLUMN IF NOT EXISTS credential_id text;
+CREATE INDEX IF NOT EXISTS decisions_credential ON decisions (credential_id);
+-- A passkey revoked from Settings (lost or stolen device): it no longer signs in, approves, pairs a
+-- watch or deletes the account. Enrolling again under the same id with a NEW key lifts it.
+ALTER TABLE credentials ADD COLUMN IF NOT EXISTS revoked_at timestamptz;
+-- The device that created an agent key (revoking that device as lost can revoke its keys too).
+ALTER TABLE agent_credentials ADD COLUMN IF NOT EXISTS created_by_device text;
 `
 
 /**
@@ -337,7 +343,23 @@ export async function migrate(db: Db, opts: { defaultOwner?: string | null } = {
          'env:' || s.client)
         WHERE s.credential_id IS NULL AND s.owner_subject IS NOT NULL`,
     )
+    // Agent keys from before created_by_device: the device recorded in their creation event.
+    await q(
+      `UPDATE agent_credentials a SET created_by_device = e.data ->> 'device_id' FROM events e
+        WHERE a.created_by_device IS NULL AND e.kind = 'agent_key_created' AND e.data ->> 'key_id' = a.id`,
+    )
     if (opts.defaultOwner) await q("UPDATE decisions SET owner_subject = $1 WHERE owner_subject IS NULL", [opts.defaultOwner])
+    // Requests from before credential ids, same rule as the standing approvals: the agent key live
+    // under that name when the request was opened, else the env credential of that name. The agent
+    // routes match a request on its credential, so a new key with an old name sees nothing of the old one.
+    await q(
+      `UPDATE decisions d SET credential_id = coalesce(
+         (SELECT a.id FROM agent_credentials a
+           WHERE a.owner_subject = d.owner_subject AND a.name = d.client AND a.created_at <= d.created_at AND (a.revoked_at IS NULL OR a.revoked_at > d.created_at)
+           ORDER BY a.created_at DESC LIMIT 1),
+         'env:' || d.client)
+        WHERE d.credential_id IS NULL AND d.owner_subject IS NOT NULL`,
+    )
     await q(
       `UPDATE standing_approvals s SET owner_subject = d.owner_subject FROM decisions d
         WHERE s.owner_subject IS NULL AND d.id = s.decision_id AND d.owner_subject IS NOT NULL`,

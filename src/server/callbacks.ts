@@ -168,6 +168,15 @@ export function createCallbackDeliverer(opts: { db: Db; receipts: Receipts; allo
       await db.query(`UPDATE ${table} SET status = 'dead', last_error = 'request or secret missing' WHERE id = $1`, [d.id])
       return false
     }
+    // An agent key revoked since the request was opened gets nothing more (no result, no receipt).
+    if (row.credential_id?.startsWith("ak_")) {
+      const live = await db.query("SELECT 1 FROM agent_credentials WHERE id = $1 AND revoked_at IS NULL", [row.credential_id])
+      if (!live.rows[0]) {
+        await db.query(`UPDATE ${table} SET status = 'dead', last_error = 'agent key revoked' WHERE id = $1`, [d.id])
+        await db.query("INSERT INTO events (decision_id, kind, data) VALUES ($1, 'callback_dead', $2)", [d.decision_id, JSON.stringify({ error: "agent key revoked", ...tag(d) })])
+        return false
+      }
+    }
     let body = d.body
     if (body === null) {
       const result = await v2Result(row, opts.receipts, opts.publicOrigin)

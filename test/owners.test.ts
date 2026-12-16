@@ -654,3 +654,229 @@ describe("migration", () => {
     expect((await db.query("SELECT owner_subject FROM decisions WHERE id = $1", [id])).rows[0]).toEqual({ owner_subject: "alice" })
   })
 })
+
+// ───────────── revocation holds (security review of 2026-12) ─────────────
+
+/** A passkey login on a new context (e.g. a second phone with the synced passkey): returns its device token. */
+async function passkeyLogin(w: World, authn: SoftAuthenticator) {
+  const o = await call(w.app, "POST", "/api/login/options", { body: {} })
+  return call(w.app, "POST", "/api/login/verify", { body: { ticket: o.body.ticket, response: authn.get(o.body.options.challenge), device_name: "other" } })
+}
+
+describe("revoking a lost device's passkey (F-9ee3178e6e)", () => {
+  it("the passkey no longer signs in anywhere; enrolling again needs the provider and a new key", async () => {
+    const w = await world()
+    const thief = await passkeyLogin(w, w.bob.authn) // the same synced passkey on a stolen phone
+    expect(thief.status, JSON.stringify(thief.body)).toBe(200)
+    // a plain revoke (as before) leaves the passkey: the holder mints a new device token
+    expect((await w.as(w.bob)("POST", `/api/devices/${thief.body.device_id}/revoke`, {})).status).toBe(200)
+    const again = await passkeyLogin(w, w.bob.authn)
+    expect(again.status).toBe(200)
+    // revoked as lost: the passkey and every passkey device using it (this one too: same passkey)
+    const r = await w.as(w.bob)("POST", `/api/devices/${again.body.device_id}/revoke`, { revoke_passkey: true })
+    expect(r.status, JSON.stringify(r.body)).toBe(200)
+    expect(r.body).toMatchObject({ passkey_revoked: true })
+    expect(r.body.devices).toEqual(expect.arrayContaining([again.body.device_id, w.bob.deviceId]))
+    expect((await passkeyLogin(w, w.bob.authn)).status).toBe(401)
+    expect((await w.as(w.bob)("GET", "/api/inbox")).status).toBe(401)
+    expect((await w.as(again.body.device_token)("GET", "/api/inbox")).status).toBe(401)
+    // the same key cannot be enrolled back through the provider either
+    const o = await call(w.app, "POST", "/api/enroll/options", { body: { id_token: "id:bob", ticket: (await call(w.app, "POST", "/api/signin/start", { body: {} })).body.ticket } })
+    const same = await call(w.app, "POST", "/api/enroll/verify", { body: { ticket: o.body.ticket, response: w.bob.authn.create(o.body.options.challenge), device_name: "bob" } })
+    expect(same.status).toBe(409)
+    expect(same.body.error).toBe("passkey_revoked")
+    // a new key (same credential id, as a provider that replaces the key in place) lifts it; the old key stays out
+    const fresh = new SoftAuthenticator(RP, ORIGIN)
+    ;(fresh as unknown as { credentialId: Uint8Array }).credentialId = w.bob.authn.credentialId
+    const bob2 = await enroll(w.app, "bob", fresh)
+    expect((await w.as(bob2)("GET", "/api/inbox")).status).toBe(200)
+    expect((await passkeyLogin(w, w.bob.authn)).status).toBe(401)
+    expect((await passkeyLogin(w, fresh)).status).toBe(200)
+  })
+
+  it("a revoked passkey cannot approve, pair a watch or delete the account from a device still holding a token", async () => {
+    const w = await world()
+    const req = await open(w, SECRET, job("Alice's deploy"))
+    // the passkey is revoked out of band (another session revoked it, the device row survived)
+    await w.db.query("UPDATE credentials SET revoked_at = now() WHERE subject = 'alice'")
+    expect((await approve(w, w.alice, [req])).status).toBe(401)
+    const watch = new SoftWatch()
+    const s = await call(w.app, "POST", "/api/watch/enroll/start", { body: { public_key: watch.publicKey, name: "w" } })
+    const l = await w.as(w.alice)("POST", "/api/watch/enroll/lookup", { code: s.body.code })
+    const challenge = await watchEnrollChallengeB64(s.body.code, l.body.public_key_sha256)
+    expect((await w.as(w.alice)("POST", "/api/watch/enroll/approve", { code: s.body.code, webauthn: w.alice.authn.get(challenge) })).status).toBe(401)
+    const d = await w.as(w.alice)("POST", "/api/me/delete/options", {})
+    expect((await w.as(w.alice)("POST", "/api/me/delete", { ticket: d.body.ticket, webauthn: w.alice.authn.get(d.body.options.challenge) })).status).toBe(401)
+    expect((await w.db.query<{ state: string }>("SELECT state FROM decisions WHERE id = $1", [req])).rows[0]?.state).toBe("delivered") // shown, never approved
+  })
+})
+
+describe("passkey sign-in racing a revocation or an account deletion (X-8f19117df1)", () => {
+  /** The passkey disappears between the route's read and its transaction (the deletion commits in between). */
+  function deleteOnCredentialUpdate(w: World, subject: string) {
+    const tx = w.db.tx
+    w.db.tx = ((fn: (q: Db["query"]) => Promise<unknown>) =>
+      tx((q) =>
+        fn(async (sql: string, params?: unknown[]) => {
+          if (sql.startsWith("UPDATE credentials SET counter")) await q("DELETE FROM credentials WHERE subject = $1", [subject])
+          return q(sql, params)
+        }),
+      )) as Db["tx"]
+    return () => (w.db.tx = tx)
+  }
+
+  it("login: no device is created for a passkey that is gone", async () => {
+    const w = await world()
+    const restore = deleteOnCredentialUpdate(w, "bob")
+    const r = await passkeyLogin(w, w.bob.authn)
+    restore()
+    expect(r.status).toBe(401)
+    expect((await w.db.query("SELECT 1 FROM devices WHERE subject = 'bob' AND revoked_at IS NULL AND id <> $1", [w.bob.deviceId])).rows).toHaveLength(0)
+  })
+
+  it("watch approval: no watch is created for a passkey that is gone", async () => {
+    const w = await world()
+    const watch = new SoftWatch()
+    const s = await call(w.app, "POST", "/api/watch/enroll/start", { body: { public_key: watch.publicKey, name: "w" } })
+    const l = await w.as(w.alice)("POST", "/api/watch/enroll/lookup", { code: s.body.code })
+    const challenge = await watchEnrollChallengeB64(s.body.code, l.body.public_key_sha256)
+    const restore = deleteOnCredentialUpdate(w, "alice")
+    const r = await w.as(w.alice)("POST", "/api/watch/enroll/approve", { code: s.body.code, webauthn: w.alice.authn.get(challenge) })
+    restore()
+    expect(r.status).toBe(401)
+    expect((await w.db.query("SELECT 1 FROM devices WHERE kind = 'watch'")).rows).toHaveLength(0)
+  })
+})
+
+describe("revoking an agent key ends what it could still get (X-b5aaf88ad8, X-099f1b9856)", () => {
+  it("its open requests are cancelled, a hold in flight ends without a result and its callbacks are not delivered", async () => {
+    const w = await world({ callbackAllowPrivate: true })
+    const key = await newKey(w, w.bob, "laptop")
+    const pending = await open(w, key.secret, job("Pending"))
+    const withCallback = await w.as(key.secret)("POST", "/v2/requests", { ...job("With callback"), callback: { url: "https://callbacks.example.test/aval" } })
+    expect(withCallback.status, JSON.stringify(withCallback.body)).toBe(202)
+    const held = w.as(key.secret)("GET", `/v2/requests/${pending}?wait=5`)
+    await new Promise((r) => setTimeout(r, 60))
+    const r = await w.as(w.bob)("POST", `/api/agent-keys/${key.id}/revoke`, {})
+    expect(r.status).toBe(200)
+    const h = await held
+    expect(h.status, JSON.stringify(h.body)).toBe(401)
+    expect(h.body.receipt).toBeUndefined()
+    const states = (await w.db.query<{ id: string; state: string }>("SELECT id, state FROM decisions WHERE credential_id = $1", [key.id])).rows
+    expect(states.every((s) => s.state === "cancelled"), JSON.stringify(states)).toBe(true)
+    // nothing left to approve in the inbox
+    expect((await approve(w, w.bob, [pending])).body.results?.[0]?.status ?? "none").not.toBe("applied")
+    // a callback queued for the key is given up, never posted
+    const posted: string[] = []
+    const { privateKey } = await generateKeyPair("EdDSA", { extractable: true })
+    const fetchImpl = (async (url: string) => (posted.push(url), new Response("ok"))) as typeof fetch
+    const deliverer = createCallbackDeliverer({ db: w.db, receipts: createReceipts(w.db, await receiptSigner({ ...(await exportJWK(privateKey)), kid: "t2" }, ORIGIN)), allowPrivate: true, fetchImpl })
+    await w.db.query(
+      "INSERT INTO callback_deliveries (id, decision_id, url) VALUES ('cb-test', $1, 'https://callbacks.example.test/aval') ON CONFLICT (decision_id) DO UPDATE SET status = 'pending', next_at = now(), attempts = 0",
+      [withCallback.body.id],
+    )
+    await deliverer.deliverDue()
+    expect(posted).toHaveLength(0)
+    expect((await w.db.query<{ status: string; last_error: string }>("SELECT status, last_error FROM callback_deliveries WHERE decision_id = $1", [withCallback.body.id])).rows[0]).toMatchObject({ status: "dead", last_error: "agent key revoked" })
+  })
+
+  it("its receipts are no longer redeemed at the resource server", async () => {
+    const w = await world()
+    const key = await newKey(w, w.alice, "laptop") // alice is the default owner: /rs serves her receipts
+    const req = await open(w, key.secret, job("Deploy"))
+    expect((await approve(w, w.alice, [req])).status).toBe(200)
+    const done = await w.as(key.secret)("GET", `/v2/requests/${req}`)
+    expect(done.body.receipt).toBeTruthy()
+    expect((await w.as(w.alice)("POST", `/api/agent-keys/${key.id}/revoke`, {})).status).toBe(200)
+    const action = { type: "aval_action", tool: "deploy.run", input: { service: "web" } }
+    const r = await call(w.app, "POST", "/rs/grants/consume", { token: GW, body: { receipt: done.body.receipt, action } })
+    expect(r.status).toBe(409)
+    // even a grant that the revocation did not expire (e.g. revoked by an older version) is refused
+    await w.db.query("UPDATE grants SET exp = now() + interval '1 hour' WHERE decision_id = $1", [req])
+    const again = await call(w.app, "POST", "/rs/grants/consume", { token: GW, body: { receipt: done.body.receipt, action } })
+    expect(again.status).toBe(409)
+    expect(again.body.error).toBe("revoked")
+  })
+})
+
+describe("revoking a lost device can take its agent keys along (X-217ed5f079)", () => {
+  it("lists the device that created each key and revokes those keys on request", async () => {
+    const w = await world()
+    const other = await passkeyLogin(w, w.bob.authn)
+    const lost = other.body.device_token as string
+    const k = await w.as(lost)("POST", "/api/agent-keys", { name: "from-lost" })
+    expect(k.status).toBe(201)
+    const mine = await newKey(w, w.bob, "mine")
+    const list = (await w.as(w.bob)("GET", "/api/agent-keys")).body.keys as { id: string; created_by: { device_id: string } | null }[]
+    expect(list.find((x) => x.id === k.body.id)?.created_by?.device_id).toBe(other.body.device_id)
+    expect(list.find((x) => x.id === mine.id)?.created_by?.device_id).toBe(w.bob.deviceId)
+    const req = await open(w, k.body.secret, job("From the lost device"))
+    const r = await w.as(w.bob)("POST", `/api/devices/${other.body.device_id}/revoke`, { revoke_agent_keys: true })
+    expect(r.status, JSON.stringify(r.body)).toBe(200)
+    expect(r.body.agent_keys_revoked).toBe(1)
+    expect((await w.as(k.body.secret)("GET", "/v2/requests")).status).toBe(401)
+    expect((await w.as(mine.secret)("GET", "/v2/requests")).status).toBe(200)
+    expect((await w.db.query<{ state: string }>("SELECT state FROM decisions WHERE id = $1", [req])).rows[0]?.state).toBe("cancelled")
+  })
+
+  it("the creating device of keys from before the column comes from their creation event", async () => {
+    const w = await world()
+    const k = await newKey(w, w.bob, "old")
+    await w.db.query("UPDATE agent_credentials SET created_by_device = NULL")
+    await migrate(w.db)
+    expect((await w.db.query<{ d: string }>("SELECT created_by_device AS d FROM agent_credentials WHERE id = $1", [k.id])).rows[0]?.d).toBe(w.bob.deviceId)
+  })
+})
+
+describe("agent routes follow the credential, not its name (X-11d7026f71)", () => {
+  it("a new key with a revoked key's name sees, cancels and reports on nothing of the old one", async () => {
+    const w = await world()
+    const k1 = await newKey(w, w.alice, "laptop")
+    const done = await open(w, k1.secret, job("Approved for k1"))
+    expect((await approve(w, w.alice, [done])).status).toBe(200)
+    // an open request of k1 that its revocation did not reach (opened by an older version, say)
+    const stale = await open(w, k1.secret, job("Left open"))
+    expect((await w.as(w.alice)("POST", `/api/agent-keys/${k1.id}/revoke`, {})).status).toBe(200)
+    await w.db.query("UPDATE decisions SET state = 'pending' WHERE id = $1", [stale])
+    const k2 = await newKey(w, w.alice, "laptop")
+    const as2 = w.as(k2.secret)
+    expect((await as2("GET", `/v2/requests/${done}`)).status).toBe(404)
+    expect((await as2("GET", "/v2/requests")).body.requests).toHaveLength(0)
+    expect((await as2("POST", `/v2/requests/${stale}/cancel`, {})).status).toBe(404)
+    expect((await as2("POST", `/v2/requests/${done}/result`, { status: "ok" })).status).toBe(404)
+    // its own requests work as usual
+    const mine = await open(w, k2.secret, job("Request of k2"))
+    expect((await as2("GET", "/v2/requests")).body.requests.map((r: { id: string }) => r.id)).toEqual([mine])
+  })
+
+  it("requests from before credential ids get the key live when they were opened, or the env credential", async () => {
+    const w = await world()
+    const k = await newKey(w, w.alice, "laptop")
+    const byKey = await open(w, k.secret, job("by key"))
+    const byEnv = await open(w, SECRET, job("by env"))
+    await w.db.query("UPDATE decisions SET credential_id = NULL")
+    await migrate(w.db)
+    const rows = new Map((await w.db.query<{ id: string; credential_id: string }>("SELECT id, credential_id FROM decisions")).rows.map((r) => [r.id, r.credential_id]))
+    expect(rows.get(byKey)).toBe(k.id)
+    expect(rows.get(byEnv)).toBe("env:agent-one")
+    expect((await w.as(k.secret)("GET", `/v2/requests/${byKey}`)).status).toBe(202)
+    expect((await w.env("GET", `/v2/requests/${byEnv}`)).status).toBe(202)
+  })
+})
+
+describe("resource servers stop with their owner (X-e0ac92f24c)", () => {
+  it("blocking the default owner stops /rs/grants/consume and /rs/decisions/:id/result", async () => {
+    const w = await world()
+    const req = await open(w, SECRET, job("Deploy"))
+    expect((await approve(w, w.alice, [req])).status).toBe(200)
+    const receipt = (await w.env("GET", `/v2/requests/${req}`)).body.receipt
+    const blocked = w.appWith({ blockedSubjects: ["alice"] })
+    const action = { type: "aval_action", tool: "deploy.run", input: { service: "web" } }
+    const c1 = await call(blocked, "POST", "/rs/grants/consume", { token: GW, body: { receipt, action } })
+    expect(c1.status).toBe(403)
+    expect(c1.body.error).toBe("subject_not_allowed")
+    expect((await call(blocked, "POST", `/rs/decisions/${req}/result`, { token: GW, body: { status: "ok" } })).status).toBe(403)
+    // still fine while she is allowed
+    expect((await call(w.app, "POST", "/rs/grants/consume", { token: GW, body: { receipt, action } })).status).toBe(200)
+  })
+})

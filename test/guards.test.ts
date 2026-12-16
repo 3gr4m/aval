@@ -515,6 +515,44 @@ describe("smaller hardening", () => {
     expect(sql).toHaveLength(2)
   })
 
+  it("without a default owner, a destination filtered by origins never receives a person's request filed under a name it lists (F-7e1eb74ef9)", async () => {
+    const hooks = parseWebhooks(JSON.stringify([{ id: "ops", url: "https://hook.test/ops", secret: "s", origins: ["agent-one", "laptop"], events: ["decision.failed", "decision.pending"] }]))
+    const emitter = createEmitter(hooks, ORIGIN, {})
+    const sql: unknown[][] = []
+    const q = (async (_text: string, params?: unknown[]) => (sql.push(params ?? []), { rows: [] })) as never
+    const row = (client: string, owner: string | null) => ({ id: "D-1", client, owner_subject: owner, state: "approved", binding_message: "x", origin: {}, created_at: new Date(), expires_at: new Date() }) as never
+    await emitter.decision(q, "decision.failed", row("laptop", "bob")) // bob's key named "laptop"
+    await emitter.decision(q, "decision.failed", row("agent-one", "alice"))
+    expect(sql).toHaveLength(0)
+    await emitter.decision(q, "decision.failed", row("agent-one", null)) // the env credential's own (unowned)
+    expect(sql).toHaveLength(1)
+  })
+
+  it("content keys only come from content: kind action and batch refuse content and content:* in an input (X-637200a4e9)", async () => {
+    const w = await world()
+    for (const input of [{ "content:body": "rm -rf /" }, { content: "hidden" }, { service: "web", "content:": "x" }]) {
+      const r = await call(w.app, "POST", "/v2/requests", { token: SECRET, body: job("Looks harmless", input) })
+      expect(r.status, JSON.stringify(input)).toBe(400)
+      expect(r.body.error_description).toMatch(/reserved for the content/)
+      const b = await call(w.app, "POST", "/v2/requests", { token: SECRET, body: { kind: "batch", title: "Clean up", actions: [{ tool: "cache.purge", input: {} }, { tool: "mail.send", input }], wait: 0 } })
+      expect(b.status, JSON.stringify(input)).toBe(400)
+      expect(b.body.error_description).toMatch(/^actions\[1\]\.input\./)
+    }
+    // a look-alike key is just input
+    expect((await call(w.app, "POST", "/v2/requests", { token: SECRET, body: job("Fine", { contents: "x", "content-type": "y" }) })).status).toBe(202)
+  })
+
+  it("concurrent opens of one credential never exceed max_pending or per_hour (F-efe1164177)", async () => {
+    for (const [limit, policy] of [["max_pending", { per_hour: 1000, max_pending: 3 }], ["per_hour", { per_hour: 3, max_pending: 1000 }]] as const) {
+      const w = await world({}, { policy: new Policy({ default_client: policy }) })
+      const results = await Promise.all(Array.from({ length: 10 }, (_, i) => call(w.app, "POST", "/v2/requests", { token: SECRET, body: job(`Concurrent ${i}`) })))
+      const statuses = results.map((r) => r.status)
+      expect(statuses.filter((s) => s === 202), `${limit}: ${statuses}`).toHaveLength(3)
+      expect(statuses.filter((s) => s === 429)).toHaveLength(7)
+      expect(await count(w, "SELECT count(*) AS n FROM decisions")).toBe(3)
+    }
+  })
+
   it("agent keys record their last use at most once a minute", async () => {
     const w = await world()
     const bob = await enroll(w.app, "bob")

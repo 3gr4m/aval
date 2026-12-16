@@ -117,7 +117,7 @@ beforeAll(async () => {
   app = createApp({
     // a sample policy: one agent that may open requests, one resource server
     policy: Policy.fromEnv(SAMPLE_POLICY),
-    emitter: createEmitter(hooks, ORIGIN),
+    emitter: createEmitter(hooks, ORIGIN, { defaultOwner: "approver-sub" }),
     db,
     cfg: { publicOrigin: ORIGIN, rpId: RP, internalHosts: [INT], clients: new Map([["agent-one", SECRET], ["devbox", "other"], ["gateway", "gateway-secret"]]), oidc: { issuer: "https://z", clientId: "c" }, defaultOwner: "approver-sub", vapidPublicKey: null, apns: true, appleAppIds: ["TEAM123.com.example.aval", "TEAM123.com.example.aval.watch"], version: "test" },
     signer,

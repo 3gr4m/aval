@@ -459,7 +459,7 @@ function Standing({ onMsg }: { onMsg: (m: string) => void }) {
   )
 }
 
-interface AgentKeyRow { id: string; name: string; created_at: string; last_used_at: string | null }
+interface AgentKeyRow { id: string; name: string; created_at: string; last_used_at: string | null; created_by: { device_id: string; name: string | null; revoked: boolean } | null }
 interface AgentKeyList { keys: AgentKeyRow[]; agent_base_url: string | null; mcp_url: string | null }
 interface NewAgentKey { id: string; name: string; secret: string; agent_base_url: string | null; mcp_url: string | null }
 
@@ -506,6 +506,7 @@ function AgentKeys({ onMsg }: { onMsg: (m: string) => void }) {
             <b>{k.name}</b>
             <br />
             <span class="small">since {new Date(k.created_at).toLocaleDateString(undefined)}{k.last_used_at ? ` · used ${relTime(k.last_used_at)}` : " · never used"}</span>
+            {k.created_by ? <><br /><span class="small">created on {k.created_by.name ?? "a device"}{k.created_by.revoked ? " (revoked)" : ""}</span></> : null}
           </span>
           <button class="deny" onClick={() => void revoke(k)}>Revoke</button>
         </div>
@@ -583,9 +584,17 @@ function Devices({ onMsg }: { onMsg: (m: string) => void }) {
       return
     }
     if (!confirm(`Revoke ${label}? It will no longer see or decide requests and will stop receiving notifications.`)) return
+    // A lost or stolen device: whoever holds it may still have the passkey (it signs in again) and the
+    // agent keys made on it. A synced passkey is the same on every device that has it, this one included.
+    const lost =
+      d.kind !== "watch" &&
+      confirm(
+        `Was ${label} lost or stolen? OK also revokes its passkey and the agent keys created on it. ` +
+          "If the passkey is synced (iCloud Keychain, Google Password Manager), every device with it is signed out, this one too: you enroll again with your account.",
+      )
     try {
-      await api(`/api/devices/${d.id}/revoke`, { body: {} })
-      onMsg("Device revoked.")
+      const r = await api<{ passkey_revoked?: boolean; agent_keys_revoked?: number }>(`/api/devices/${d.id}/revoke`, { body: lost ? { revoke_passkey: true, revoke_agent_keys: true } : {} })
+      onMsg(lost ? `Device revoked, with its passkey${r.agent_keys_revoked ? ` and ${r.agent_keys_revoked} agent key(s)` : ""}.` : "Device revoked.")
     } catch (e) {
       onMsg(String((e as Error).message ?? e))
     }
