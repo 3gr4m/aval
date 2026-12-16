@@ -36,6 +36,7 @@ const app = createApp({
     publicOrigin: cfg.publicOrigin,
     rpId: cfg.rpId,
     internalHosts: cfg.internalHosts,
+    internalListener: cfg.internalPort !== null,
     clients: cfg.clients,
     oidc: { issuer: cfg.oidc.issuer, clientId: cfg.oidc.clientId, extraScopes: cfg.oidc.extraScopes },
     vapidPublicKey: cfg.vapid?.publicKey ?? null,
@@ -86,9 +87,15 @@ notifier.start()
 const housekeeping = setInterval(() => void purgeExpired(db.query).catch((err) => console.error("purge:", (err as Error).message)), 10 * 60_000)
 housekeeping.unref()
 const server = serve({ fetch: root.fetch, port: cfg.port }, (info) => console.log(`aval ${readVersion()} on port ${info.port}`))
+// The internal routes answer only here: this listener marks its requests (the public one never does).
+const internalServer =
+  cfg.internalPort === null
+    ? null
+    : serve({ fetch: (req, env) => root.fetch(req, { ...(env as object), avalInternal: true }), port: cfg.internalPort }, (info) => console.log(`aval internal routes on port ${info.port}`))
 for (const sig of ["SIGTERM", "SIGINT"] as const) {
   process.on(sig, () => {
     notifier.stop()
+    internalServer?.close()
     server.close(() => void db.close().finally(() => process.exit(0)))
     setTimeout(() => process.exit(0), 10_000).unref()
   })

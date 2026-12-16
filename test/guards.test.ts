@@ -567,6 +567,36 @@ describe("smaller hardening", () => {
   })
 })
 
+describe("internal routes on their own listener (F-224c3644ee)", () => {
+  /** A raw call, optionally as the internal listener would mark it. */
+  const raw = (app: World["app"], path: string, opts: { host: string; internal?: boolean; method?: string; body?: unknown }) =>
+    app.request(
+      path,
+      { method: opts.method ?? "GET", headers: { host: opts.host, authorization: `Bearer ${SECRET}`, "content-type": "application/json" }, body: opts.body === undefined ? undefined : JSON.stringify(opts.body) },
+      opts.internal ? { avalInternal: true } : {},
+    )
+
+  it("with AVAL_INTERNAL_PORT a forged internal Host on the public listener gets 404; the internal listener answers whatever the Host", async () => {
+    const w = await world({ internalListener: true, agentRoutes: "internal" })
+    for (const path of ["/v2/requests", "/rs/grants/consume"]) {
+      const method = path === "/rs/grants/consume" ? "POST" : "GET"
+      expect((await raw(w.app, path, { host: INT, method, body: method === "POST" ? {} : undefined })).status, path).toBe(404)
+    }
+    expect((await raw(w.app, "/v2/requests", { host: "aval_aval", internal: true })).status).toBe(200)
+    expect((await raw(w.app, "/v2/requests", { host: RP, internal: true })).status).toBe(200)
+    expect((await raw(w.app, "/rs/grants/consume", { host: RP, internal: true, method: "POST", body: {} })).status).not.toBe(404)
+    // the PWA and health answer on both
+    expect((await raw(w.app, "/health", { host: RP })).status).toBe(200)
+    expect((await raw(w.app, "/health", { host: "localhost", internal: true })).status).toBe(200)
+  })
+
+  it("without it, the Host still decides (unchanged)", async () => {
+    const w = await world({ agentRoutes: "internal" })
+    expect((await raw(w.app, "/v2/requests", { host: INT })).status).toBe(200)
+    expect((await raw(w.app, "/v2/requests", { host: RP })).status).toBe(404)
+  })
+})
+
 describe("standing approvals and receipts follow the credential, not its name", () => {
   const standingJob = (input: Record<string, unknown>) => job("Deploy", input, { standing: { uses: 5 } })
 

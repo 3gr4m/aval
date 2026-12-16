@@ -29,6 +29,8 @@ export interface Config {
   publicOrigin: string
   rpId: string
   internalHosts: string[]
+  /** AVAL_INTERNAL_PORT: a second listener for the internal routes (then the Host header no longer decides). */
+  internalPort: number | null
   receiptKeyJwk: Record<string, unknown>
   vapid: { publicKey: string; privateKey: string; subject: string } | null
   /** Native push (APNs) for the iOS app; without a key, Web Push only. */
@@ -147,6 +149,12 @@ export function loadConfig(): Config {
   if (agentRoutes !== "public" && agentRoutes !== "internal") throw new Error("AVAL_AGENT_ROUTES must be public or internal")
   const internalHosts = list(process.env.AVAL_INTERNAL_HOSTS).map((h) => h.toLowerCase())
   if (!internalHosts.length && agentRoutes === "internal") throw new Error("missing env AVAL_INTERNAL_HOSTS (or set AVAL_AGENT_ROUTES=public)")
+  const port = Number(env("PORT", "8080"))
+  const internalPortRaw = process.env.AVAL_INTERNAL_PORT?.trim()
+  const internalPort = internalPortRaw ? Number(internalPortRaw) : null
+  if (internalPort !== null && (!Number.isInteger(internalPort) || internalPort < 1 || internalPort > 65535 || internalPort === port)) {
+    throw new Error("AVAL_INTERNAL_PORT must be a TCP port other than PORT")
+  }
   const allowedSubjects = list(process.env.AVAL_ALLOWED_SUBJECTS)
   const openSignup = process.env.AVAL_OPEN_SIGNUP === "true" || process.env.AVAL_OPEN_SIGNUP === "1"
   if (!openSignup && !allowedSubjects.length) throw new Error("set AVAL_ALLOWED_SUBJECTS (who may approve) or AVAL_OPEN_SIGNUP=true (anyone from the issuer)")
@@ -154,7 +162,8 @@ export function loadConfig(): Config {
   const clients = clientSecrets()
   if (clients.size && !defaultOwner) throw new Error("AVAL_CLIENT_SECRET_* credentials need an owner: set AVAL_DEFAULT_OWNER (an OIDC subject)")
   return {
-    port: Number(env("PORT", "8080")),
+    port,
+    internalPort,
     databaseUrl: env("AVAL_DATABASE_URL"),
     publicOrigin,
     rpId: env("AVAL_RP_ID", new URL(publicOrigin).hostname),

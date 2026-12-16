@@ -151,8 +151,9 @@ only offers "Other devices" (QR/security key) when creating the passkey.
 | `POST /api/decisions/:id/deny` | device or watch | denies without signing (denying grants nothing); same state, events and webhooks as a batch |
 | `GET /.well-known/aval-jwks.json` | anyone | public key of the receipts |
 
-`/v2/*`, `/mcp` and `/rs/*` only answer on the hosts in `AVAL_INTERNAL_HOSTS` (`/v2/*` and `/mcp`
-also on the public origin with `AVAL_AGENT_ROUTES=public`). The v1 API
+`/v2/*`, `/mcp` and `/rs/*` only answer on the internal port (`AVAL_INTERNAL_PORT`) or, without it,
+on the hosts in `AVAL_INTERNAL_HOSTS` (`/v2/*` and `/mcp` also on the public origin with
+`AVAL_AGENT_ROUTES=public`). The v1 API
 (`/agent/*`, CIBA) and its CLI were removed; see
 [docs/api-v2.md](docs/api-v2.md#removed-in-this-version).
 
