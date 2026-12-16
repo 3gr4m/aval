@@ -149,6 +149,10 @@ function Enroll({ config, error, onLogin }: { config: Config | null; error: stri
 
 const EMAIL_NOT_VERIFIED = "Your e-mail is not confirmed yet. Confirm it with the link or code the sign-in provider sent you, then sign in again."
 
+/** Signs a device out by its token (best effort: an already forgotten token is fine). */
+const forgetToken = (token: string) =>
+  fetch(href("/api/device/forget"), { method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" }, body: "{}" }).then(() => {}, () => {})
+
 function Callback({ config, onDone }: { config: Config; onDone: (msg: string) => void }) {
   const [step, setStep] = useState("Checking the sign-in…")
   const [error, setError] = useState<string | null>(null)
@@ -185,22 +189,26 @@ function Callback({ config, onDone }: { config: Config; onDone: (msg: string) =>
   }
   // Signing proof: some password managers create the passkey but sign with a different key.
   // One Face ID now confirms that it signs correctly; if not, undo the enrollment.
+  // Any failure before the device token is stored (proof cancelled or rejected) forgets the
+  // enrolled device, so no active device is left behind whose token nobody kept.
   const prove = async () => {
     if (!created || !proofOpts) return
+    let stored = false
     try {
       const proof = await startAuthentication({ optionsJSON: { ...proofOpts.options, allowCredentials: [{ id: created.credential_id, type: "public-key", transports: ["internal"] }] } })
       try {
         const lv = await api<{ device_token: string }>("/api/login/verify", { body: { ticket: proofOpts.ticket, response: proof, device_name: "proof" }, auth: false })
-        await fetch(href("/api/device/forget"), { method: "POST", headers: { authorization: `Bearer ${lv.device_token}`, "content-type": "application/json" }, body: "{}" }).catch(() => {})
+        await forgetToken(lv.device_token)
       } catch (e) {
-        await fetch(href("/api/device/forget"), { method: "POST", headers: { authorization: `Bearer ${created.device_token}`, "content-type": "application/json" }, body: "{}" }).catch(() => {})
         throw new Error("This passkey does not sign correctly (the password manager used seems incompatible). Delete the Aval passkey you just created and enroll again, saving it to the system keychain. Detail: " + ((e as Error).message ?? e))
       }
       await kv.set("device_token", created.device_token)
       await kv.set("credential_id", created.credential_id)
+      stored = true
       onDone("Device enrolled.")
       replace("/")
     } catch (e) {
+      if (!stored) await forgetToken(created.device_token)
       fail(e)
     }
   }
@@ -359,6 +367,8 @@ function urlB64ToBytes(s: string): Uint8Array {
 
 function Settings({ config, onMsg }: { config: Config | null; onMsg: (m: string) => void }) {
   const [perm, setPerm] = useState(typeof Notification !== "undefined" ? Notification.permission : "unsupported")
+  // Bumped when revoking a device also revokes agent keys, so the key list reloads.
+  const [keysVersion, setKeysVersion] = useState(0)
   const enablePush = async () => {
     try {
       if (!config?.vapid_public_key) throw new Error("server has no push key")
@@ -386,9 +396,9 @@ function Settings({ config, onMsg }: { config: Config | null; onMsg: (m: string)
       <div class="actions">
         <button onClick={async () => { try { const r = await api<{ sent: number }>("/api/push/test", { body: {} }); onMsg(`Test sent (${r.sent}).`) } catch (e) { onMsg(String((e as Error).message)) } }}>Test notifications</button>
       </div>
-      <Devices onMsg={onMsg} />
+      <Devices onMsg={onMsg} onKeysRevoked={() => setKeysVersion((v) => v + 1)} />
       <Standing onMsg={onMsg} />
-      <AgentKeys onMsg={onMsg} />
+      <AgentKeys onMsg={onMsg} version={keysVersion} />
       <DeleteAccount onMsg={onMsg} />
       {hasPages(config) && <p class="small legal"><PageLinks config={config} /></p>}
       <p class="small">Aval {config?.version ?? ""}</p>
@@ -464,13 +474,13 @@ interface AgentKeyList { keys: AgentKeyRow[]; agent_base_url: string | null; mcp
 interface NewAgentKey { id: string; name: string; secret: string; agent_base_url: string | null; mcp_url: string | null }
 
 /** Settings → Agent keys: credentials for your agents (requests opened with them come to you). The secret is shown once. */
-function AgentKeys({ onMsg }: { onMsg: (m: string) => void }) {
+function AgentKeys({ onMsg, version }: { onMsg: (m: string) => void; version: number }) {
   const [list, setList] = useState<AgentKeyList | null>(null)
   const [name, setName] = useState("")
   const [created, setCreated] = useState<NewAgentKey | null>(null)
   const [busy, setBusy] = useState(false)
   const load = () => api<AgentKeyList>("/api/agent-keys").then(setList).catch(() => setList(null))
-  useEffect(() => void load(), [])
+  useEffect(() => void load(), [version])
   const create = async () => {
     setBusy(true)
     try {
@@ -573,7 +583,7 @@ function DeleteAccount({ onMsg }: { onMsg: (m: string) => void }) {
 }
 
 /** Settings → Devices: every device that decides for you (passkey and watch); any of them can be revoked. */
-function Devices({ onMsg }: { onMsg: (m: string) => void }) {
+function Devices({ onMsg, onKeysRevoked }: { onMsg: (m: string) => void; onKeysRevoked: () => void }) {
   const [list, setList] = useState<DeviceRow[] | null>(null)
   const load = () => api<{ devices: DeviceRow[] }>("/api/devices").then((r) => setList(r.devices)).catch(() => setList(null))
   useEffect(() => void load(), [])
@@ -595,6 +605,7 @@ function Devices({ onMsg }: { onMsg: (m: string) => void }) {
     try {
       const r = await api<{ passkey_revoked?: boolean; agent_keys_revoked?: number }>(`/api/devices/${d.id}/revoke`, { body: lost ? { revoke_passkey: true, revoke_agent_keys: true } : {} })
       onMsg(lost ? `Device revoked, with its passkey${r.agent_keys_revoked ? ` and ${r.agent_keys_revoked} agent key(s)` : ""}.` : "Device revoked.")
+      if (r.agent_keys_revoked) onKeysRevoked()
     } catch (e) {
       onMsg(String((e as Error).message ?? e))
     }
