@@ -10,7 +10,7 @@ import { createRemoteJWKSet, jwtVerify } from "jose"
 
 export interface IdentityVerifier {
   /**
-   * `nonce`: the one the PWA sent to the provider with this login; the id_token must carry it.
+   * `nonce`: the one the server issued for this sign-in (POST /api/signin/start, single use); the id_token must carry it.
    * `accessToken`: from the same token response, used only to read `email_verified` from userinfo
    * when the id_token does not carry it and a verified e-mail is required.
    */

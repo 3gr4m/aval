@@ -129,7 +129,15 @@ function Enroll({ config, error, onLogin }: { config: Config | null; error: stri
       {err && <p class="error">{err}</p>}
       <button class="primary" disabled={!config || busy} onClick={async () => {
         setBusy(true)
-        await startLogin(config!.oidc.issuer, config!.oidc.client_id, config!.oidc.extra_scopes ?? [])
+        setErr(null)
+        try {
+          // The server picks this sign-in's nonce; the ticket brings it back when the id_token arrives.
+          const s = await api<{ ticket: string; nonce: string }>("/api/signin/start", { body: {}, auth: false })
+          await startLogin(config!.oidc.issuer, config!.oidc.client_id, s, config!.oidc.extra_scopes ?? [])
+        } catch (e) {
+          setErr(e instanceof ApiError ? e.message : String((e as Error).message ?? e))
+          setBusy(false)
+        }
       }}>Sign in</button>
       <p class="small">Sign in with your account, as usual. Then you create a signing passkey on this device: it is only used to sign your approvals, with the device's biometrics.</p>
       <button disabled={busy} onClick={login}>Use a signing passkey you already created</button>
@@ -144,7 +152,7 @@ const EMAIL_NOT_VERIFIED = "Your e-mail is not confirmed yet. Confirm it with th
 function Callback({ config, onDone }: { config: Config; onDone: (msg: string) => void }) {
   const [step, setStep] = useState("Checking the sign-in…")
   const [error, setError] = useState<string | null>(null)
-  const [idToken, setIdToken] = useState<{ idToken: string; nonce: string; accessToken?: string } | null>(null)
+  const [idToken, setIdToken] = useState<{ idToken: string; ticket: string; accessToken?: string } | null>(null)
   const [enrollOpts, setEnrollOpts] = useState<Options | null>(null)
   // After creating: the signing proof needs its own tap (WebAuthn must be called from a gesture).
   const [created, setCreated] = useState<{ device_token: string; credential_id: string } | null>(null)
@@ -154,7 +162,7 @@ function Callback({ config, onDone }: { config: Config; onDone: (msg: string) =>
   }, [])
   useEffect(() => {
     if (idToken)
-      api<Options>("/api/enroll/options", { body: { id_token: idToken.idToken, nonce: idToken.nonce, access_token: idToken.accessToken }, auth: false })
+      api<Options>("/api/enroll/options", { body: { id_token: idToken.idToken, ticket: idToken.ticket, access_token: idToken.accessToken }, auth: false })
         .then(setEnrollOpts)
         .catch((e) => setError(e instanceof ApiError && e.code === "email_not_verified" ? EMAIL_NOT_VERIFIED : e instanceof ApiError ? e.message : String(e.message ?? e)))
   }, [idToken])

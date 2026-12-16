@@ -10,17 +10,22 @@ const OIDC_KEY = scoped("aval.oidc")
 interface Pending {
   state: string
   verifier: string
-  nonce: string
+  /** The server's ticket for this sign-in: it holds the nonce and is handed back with the id_token. */
+  ticket: string
   createdAt: number
 }
 
-/** `extraScopes`: the instance's AVAL_OIDC_EXTRA_SCOPES, added to `openid profile email` (`email` brings `email_verified`). */
-export async function startLogin(issuer: string, clientId: string, extraScopes: string[] = []): Promise<never> {
+/**
+ * `signin`: from POST /api/signin/start; the nonce is the server's, so an id_token is only accepted for
+ * a sign-in the server started, once. `extraScopes`: the instance's AVAL_OIDC_EXTRA_SCOPES, added to
+ * `openid profile email` (`email` brings `email_verified`).
+ */
+export async function startLogin(issuer: string, clientId: string, signin: { ticket: string; nonce: string }, extraScopes: string[] = []): Promise<never> {
   const doc = await (await fetch(`${issuer}/.well-known/openid-configuration`, { signal: AbortSignal.timeout(10_000) })).json()
   const p: Pending = {
     state: b64url(crypto.getRandomValues(new Uint8Array(24))),
     verifier: b64url(crypto.getRandomValues(new Uint8Array(32))),
-    nonce: b64url(crypto.getRandomValues(new Uint8Array(16))),
+    ticket: signin.ticket,
     createdAt: Date.now(),
   }
   sessionStorage.setItem(OIDC_KEY, JSON.stringify({ ...p, token_endpoint: doc.token_endpoint }))
@@ -30,7 +35,7 @@ export async function startLogin(issuer: string, clientId: string, extraScopes: 
     response_type: "code",
     scope: [...new Set(["openid", "profile", "email", ...extraScopes])].join(" "),
     state: p.state,
-    nonce: p.nonce,
+    nonce: signin.nonce,
     code_challenge: b64url(await sha256(p.verifier)),
     code_challenge_method: "S256",
     prompt: "login",
@@ -40,11 +45,11 @@ export async function startLogin(issuer: string, clientId: string, extraScopes: 
 }
 
 /**
- * Exchanges the code for the id_token (with this sign-in's nonce, which the server checks). The access
+ * Exchanges the code for the id_token (the server checks it carries the nonce of this sign-in's ticket). The access
  * token goes along only so the server can read `email_verified` from userinfo when the id_token lacks it.
  * Throws with a readable message if anything does not match.
  */
-export async function finishLogin(clientId: string): Promise<{ idToken: string; nonce: string; accessToken?: string }> {
+export async function finishLogin(clientId: string): Promise<{ idToken: string; ticket: string; accessToken?: string }> {
   const params = new URLSearchParams(location.search)
   const raw = sessionStorage.getItem(OIDC_KEY)
   sessionStorage.removeItem(OIDC_KEY)
@@ -60,5 +65,5 @@ export async function finishLogin(clientId: string): Promise<{ idToken: string; 
   })
   const data = await res.json()
   if (!res.ok || !data.id_token) throw new Error(`the sign-in provider did not return an id_token (${data.error ?? res.status})`)
-  return { idToken: data.id_token as string, nonce: p.nonce, accessToken: typeof data.access_token === "string" ? data.access_token : undefined }
+  return { idToken: data.id_token as string, ticket: p.ticket, accessToken: typeof data.access_token === "string" ? data.access_token : undefined }
 }

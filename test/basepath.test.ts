@@ -93,7 +93,7 @@ async function call(method: string, path: string, opts: { body?: unknown; host?:
 }
 
 async function enroll(i: Instance) {
-  const o = await call("POST", `${i.base}/api/enroll/options`, { body: { id_token: "id-token-ok" } })
+  const o = await call("POST", `${i.base}/api/enroll/options`, { body: { id_token: "id-token-ok", ticket: (await call("POST", `${i.base}/api/signin/start`, { body: {} })).body.ticket } })
   expect(o.status, JSON.stringify(o.body)).toBe(200)
   const v = await call("POST", `${i.base}/api/enroll/verify`, { body: { ticket: o.body.ticket, response: i.authn.create(o.body.options.challenge), device_name: "iPhone" } })
   expect(v.status, JSON.stringify(v.body)).toBe(200)

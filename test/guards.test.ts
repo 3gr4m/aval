@@ -49,7 +49,7 @@ async function call(app: App, method: string, path: string, opts: { body?: unkno
   return { status: res.status, body, headers: res.headers }
 }
 
-const enrollOptions = (app: App, sub: string, ip?: string) => call(app, "POST", "/api/enroll/options", { body: { id_token: `id:${sub}`, nonce: "n" }, ip })
+const enrollOptions = async (app: App, sub: string, ip?: string) => call(app, "POST", "/api/enroll/options", { body: { id_token: `id:${sub}`, ticket: (await call(app, "POST", "/api/signin/start", { body: {}, ip })).body.ticket }, ip })
 const enrollVerify = (app: App, ticket: string, challenge: string, authn: SoftAuthenticator, ip?: string) =>
   call(app, "POST", "/api/enroll/verify", { body: { ticket, response: authn.create(challenge), device_name: "test" }, ip })
 

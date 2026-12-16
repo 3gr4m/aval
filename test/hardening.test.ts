@@ -62,7 +62,7 @@ async function call(a: App, method: string, path: string, opts: { body?: unknown
 
 /** Enrolls a passkey for `subject` (the stub identity takes "id:<subject>" as the id_token). */
 async function enroll(a: App, authn: SoftAuthenticator, subject: string) {
-  const o = await call(a, "POST", "/api/enroll/options", { body: { id_token: `id:${subject}`, nonce: "n" } })
+  const o = await call(a, "POST", "/api/enroll/options", { body: { id_token: `id:${subject}`, ticket: (await call(a, "POST", "/api/signin/start", { body: {} })).body.ticket } })
   expect(o.status, JSON.stringify(o.body)).toBe(200)
   return call(a, "POST", "/api/enroll/verify", { body: { ticket: o.body.ticket, response: authn.create(o.body.options.challenge), device_name: subject } })
 }
@@ -157,7 +157,7 @@ describe("routes anyone can call", () => {
   it("rate limit per client address, from the configured header", async () => {
     const app = appWith({ openRateLimit: 3, clientIpHeader: "x-real-ip" })
     for (let i = 0; i < 3; i++) expect((await call(app, "POST", "/api/login/options", { body: {}, ip: "198.51.100.7" })).status).toBe(200)
-    const over = await call(app, "POST", "/api/enroll/options", { body: { id_token: "id:alice", nonce: "n" }, ip: "198.51.100.7" })
+    const over = await call(app, "POST", "/api/enroll/options", { body: { id_token: "id:alice", ticket: (await call(app, "POST", "/api/signin/start", { body: {}, ip: "198.51.100.7" })).body.ticket }, ip: "198.51.100.7" })
     expect(over.status).toBe(429)
     expect(over.body.error).toBe("slow_down")
     expect(Number(over.headers.get("retry-after"))).toBeGreaterThan(0)

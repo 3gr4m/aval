@@ -125,7 +125,7 @@ beforeAll(async () => {
     })
   })
 
-  const o = await call("POST", "/api/enroll/options", { body: { id_token: "id-token-ok" } })
+  const o = await call("POST", "/api/enroll/options", { body: { id_token: "id-token-ok", ticket: (await call("POST", "/api/signin/start", { body: {} })).body.ticket } })
   const v = await call("POST", "/api/enroll/verify", { body: { ticket: o.body.ticket, response: authn.create(o.body.options.challenge), device_name: "iPhone" } })
   expect(v.status, JSON.stringify(v.body)).toBe(200)
   deviceToken = v.body.device_token
