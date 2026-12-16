@@ -25,6 +25,7 @@ import { basePathOf, stripBase } from "../src/server/util.js"
 import { renderIndex, renderManifest } from "../src/server/web.js"
 import { memoryDb } from "./helpers/pglite.js"
 import { SoftAuthenticator } from "./helpers/softauthn.js"
+import { enrollWithPasskey } from "./helpers/signin.js"
 
 const HOST = "https://aval.test"
 const RP = "aval.test"
@@ -93,11 +94,8 @@ async function call(method: string, path: string, opts: { body?: unknown; host?:
 }
 
 async function enroll(i: Instance) {
-  const o = await call("POST", `${i.base}/api/enroll/options`, { body: { id_token: "id-token-ok", ticket: (await call("POST", `${i.base}/api/signin/start`, { body: {} })).body.ticket } })
-  expect(o.status, JSON.stringify(o.body)).toBe(200)
-  const v = await call("POST", `${i.base}/api/enroll/verify`, { body: { ticket: o.body.ticket, response: i.authn.create(o.body.options.challenge), device_name: "iPhone" } })
-  expect(v.status, JSON.stringify(v.body)).toBe(200)
-  i.deviceToken = v.body.device_token
+  const v = await enrollWithPasskey((path, body, token) => call("POST", `${i.base}${path}`, { body, token }), "id-token-ok", i.authn)
+  i.deviceToken = v.device_token
 }
 
 async function inbox(i: Instance): Promise<DecisionView[]> {

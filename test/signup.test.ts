@@ -21,6 +21,7 @@ import { purgeRetention } from "../src/server/retention.js"
 import { createEmitter, parseWebhooks } from "../src/server/webhooks.js"
 import { memoryDb } from "./helpers/pglite.js"
 import { SoftAuthenticator } from "./helpers/softauthn.js"
+import { confirmWithPasskey, enrollWithPasskey, signIn, type Post } from "./helpers/signin.js"
 
 const ORIGIN = "https://aval.test"
 const RP = "aval.test"
@@ -51,17 +52,14 @@ async function call(app: App, method: string, path: string, opts: { body?: unkno
   return { status: res.status, body, headers: res.headers }
 }
 
-const enrollOptions = async (app: App, sub: string, ip?: string) => call(app, "POST", "/api/enroll/options", { body: { id_token: `id:${sub}`, ticket: (await call(app, "POST", "/api/signin/start", { body: {}, ip })).body.ticket }, ip })
-const enrollVerify = (app: App, ticket: string, challenge: string, authn: SoftAuthenticator, ip?: string) =>
-  call(app, "POST", "/api/enroll/verify", { body: { ticket, response: authn.create(challenge), device_name: "test" }, ip })
+const poster = (app: App, ip?: string): Post => (path, body, token) => call(app, "POST", path, { body, token, ip })
+/** Sign-in only (the sign-up limits apply here): answers /api/signin/finish. */
+const signin = (app: App, sub: string, ip?: string) => signIn(poster(app, ip), `id:${sub}`)
 
 async function enroll(app: App, sub: string, ip?: string): Promise<Person> {
   const authn = new SoftAuthenticator(RP, ORIGIN)
-  const o = await enrollOptions(app, sub, ip)
-  expect(o.status, JSON.stringify(o.body)).toBe(200)
-  const v = await enrollVerify(app, o.body.ticket, o.body.options.challenge, authn, ip)
-  expect(v.status, JSON.stringify(v.body)).toBe(200)
-  return { sub, authn, token: v.body.device_token, deviceId: v.body.device_id }
+  const v = await enrollWithPasskey(poster(app, ip), `id:${sub}`, authn)
+  return { sub, authn, token: v.device_token, deviceId: v.device_id }
 }
 
 async function world(cfg: Partial<AppConfig> = {}, extra: Partial<Deps> = {}) {
@@ -86,8 +84,11 @@ type World = Awaited<ReturnType<typeof world>>
 
 const job = (title = "Restart web", input: Record<string, unknown> = { service: "web" }) => ({ kind: "action", title, action: { tool: "deploy.run", input }, wait: 0 })
 
+/** Creating an agent key takes the passkey (purpose agent_key). */
+const keyBody = async (w: World, p: Person, name: string) => ({ name, ...(await confirmWithPasskey(poster(w.app), p.token, "agent_key", p.authn)) })
+
 async function newKey(w: World, p: Person, name: string): Promise<string> {
-  const r = await w.as(p)("POST", "/api/agent-keys", { name })
+  const r = await w.as(p)("POST", "/api/agent-keys", await keyBody(w, p, name))
   expect(r.status, JSON.stringify(r.body)).toBe(201)
   return r.body.secret
 }
@@ -116,7 +117,7 @@ describe("open sign-up limits", () => {
     const w = await world({ maxPeople: 2 })
     const alice = await enroll(w.app, "alice")
     await enroll(w.app, "bob")
-    const refused = await enrollOptions(w.app, "carol")
+    const refused = await signin(w.app, "carol")
     expect(refused.status).toBe(403)
     expect(refused.body).toEqual({ error: "signup_closed", error_description: "Sign-up is temporarily closed" })
     // a second device of an existing person, and after revoking every device the person still counts
@@ -125,20 +126,17 @@ describe("open sign-up limits", () => {
     await enroll(w.app, "alice")
   })
 
-  it("AVAL_NEW_PEOPLE_PER_DAY: counts first enrollments in the UTC day, enforced again at verify", async () => {
+  it("AVAL_NEW_PEOPLE_PER_DAY: counts first sign-ins in the UTC day", async () => {
     const w = await world({ newPeoplePerDay: 2 })
     await enroll(w.app, "alice")
-    // carol and dave both get options while there is room for one more; only the first to finish gets in
-    const oc = await enrollOptions(w.app, "carol")
-    const od = await enrollOptions(w.app, "dave")
-    expect([oc.status, od.status]).toEqual([200, 200])
-    expect((await enrollVerify(w.app, oc.body.ticket, oc.body.options.challenge, new SoftAuthenticator(RP, ORIGIN))).status).toBe(200)
-    const late = await enrollVerify(w.app, od.body.ticket, od.body.options.challenge, new SoftAuthenticator(RP, ORIGIN))
+    // carol and dave sign in while there is room for one more: only the first gets in
+    const [oc, late] = await Promise.all([signin(w.app, "carol"), signin(w.app, "dave")])
+    expect(oc.status, JSON.stringify(oc.body)).toBe(200)
     expect(late.status).toBe(429)
     expect(late.body.error_description).toBe("Sign-up is temporarily closed")
-    expect(Number(late.headers.get("retry-after"))).toBeGreaterThan(0)
+    expect(Number(late.headers?.get("retry-after"))).toBeGreaterThan(0)
     expect((await w.db.query("SELECT count(*)::int AS n FROM devices WHERE subject = 'dave'")).rows[0]).toEqual({ n: 0 })
-    expect((await enrollOptions(w.app, "erin")).status).toBe(429)
+    expect((await signin(w.app, "erin")).status).toBe(429)
     await enroll(w.app, "alice") // not a new person
     // yesterday's sign-ups do not count
     await w.db.query("UPDATE signups SET at = now() - interval '1 day' - interval '1 hour'")
@@ -148,7 +146,7 @@ describe("open sign-up limits", () => {
   it("AVAL_NEW_PEOPLE_PER_IP_PER_DAY: per client address", async () => {
     const w = await world({ newPeoplePerIpPerDay: 1 })
     await enroll(w.app, "alice", "10.0.0.1")
-    const refused = await enrollOptions(w.app, "bob", "10.0.0.1")
+    const refused = await signin(w.app, "bob", "10.0.0.1")
     expect(refused.status).toBe(429)
     expect(refused.body).toEqual({ error: "signup_limited", error_description: "Too many new accounts from this network today" })
     await enroll(w.app, "bob", "10.0.0.2")
@@ -191,7 +189,7 @@ describe("requests per person", () => {
     const bob = await enroll(w.app, "bob")
     await newKey(w, bob, "one")
     await newKey(w, bob, "two")
-    const third = await w.as(bob)("POST", "/api/agent-keys", { name: "three" })
+    const third = await w.as(bob)("POST", "/api/agent-keys", await keyBody(w, bob, "three"))
     expect(third.status).toBe(429)
     expect(third.body.error_description).toMatch(/at most 2 agent keys/)
   })
@@ -314,7 +312,7 @@ describe("person webhook events", () => {
     const created = JSON.parse(before[0]!.body)
     expect(created).toMatchObject({ type: "person.created", data: { subject: "bob" } })
     expect(Object.keys(created.data).sort()).toEqual(["created_at", "subject"])
-    const o = await w.as(bob)("POST", "/api/me/delete/options", {})
+    const o = await w.as(bob)("POST", "/api/passkey/challenge", { purpose: "delete_account" })
     expect((await w.as(bob)("POST", "/api/me/delete", { ticket: o.body.ticket, webauthn: bob.authn.get(o.body.options.challenge) })).status).toBe(200)
     const rows = (await w.db.query<{ hook_id: string; event_type: string; body: string }>("SELECT hook_id, event_type, body FROM webhook_deliveries ORDER BY created_at")).rows
     // the person.created delivery carried the subject: deleting the account removed it

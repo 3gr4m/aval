@@ -15,6 +15,7 @@ import { Policy } from "../src/server/policy.js"
 import { receiptSigner } from "../src/server/receipts.js"
 import { memoryDb } from "./helpers/pglite.js"
 import { SoftAuthenticator } from "./helpers/softauthn.js"
+import { confirmWithPasskey, enrollWithPasskey } from "./helpers/signin.js"
 
 const ORIGIN = "https://aval.test"
 const RP = "aval.test"
@@ -112,10 +113,9 @@ beforeAll(async () => {
     push: { kick() {}, notifyFailed: async () => 0, sendToDevice: async (deviceId, p) => { pushes.push({ deviceId, url: p.url, body: p.body }); return 1 }, allowedEndpoint: () => true },
     pollMs: 50,
   })
-  const o = await call("POST", "/api/enroll/options", { body: { id_token: "ok", ticket: (await call("POST", "/api/signin/start", { body: {} })).body.ticket } })
-  const v = await call("POST", "/api/enroll/verify", { body: { ticket: o.body.ticket, response: authn.create(o.body.options.challenge), device_name: "iPhone" } })
-  phoneToken = v.body.device_token
-  phoneId = v.body.device_id
+  const v = await enrollWithPasskey((path, body, token) => call("POST", path, { body, token }), "ok", authn)
+  phoneToken = v.device_token
+  phoneId = v.device_id
 })
 
 describe("watch enrollment (pairing code + passkey)", () => {
@@ -176,7 +176,10 @@ describe("watch enrollment (pairing code + passkey)", () => {
     const { watch, token, deviceId } = await enrollWatch("To revoke")
     const d = await open({ kind: "decision", questions: [{ question: "?", options: ["A", "B"] }] })
     const view = (await watchInbox(token)).find((x) => x.id === d.id)!
-    expect((await phone("POST", `/api/devices/${deviceId}/revoke`)).status).toBe(200)
+    // Revoking another device takes the passkey.
+    expect((await phone("POST", `/api/devices/${deviceId}/revoke`)).status).toBe(401)
+    const confirm = await confirmWithPasskey((path, body, token) => call("POST", path, { body, token }), phoneToken, "revoke_device", authn)
+    expect((await phone("POST", `/api/devices/${deviceId}/revoke`, confirm)).status).toBe(200)
     expect((await phone("GET", "/api/devices")).body.devices.map((w: { id: string }) => w.id)).not.toContain(deviceId)
     expect((await call("GET", "/api/inbox", { token })).status).toBe(401)
     expect((await watchDecide(token, watch, [{ view, draft: { verdict: "approve", answers: { 0: ["A"] } } }])).status).toBe(401)

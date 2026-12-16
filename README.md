@@ -29,7 +29,8 @@ action you approved.
 - **Offline-first PWA:** decide offline, sign when back online; Web Push notifications.
 - **Integrations:** per-request callbacks and instance webhooks, both signed with
   Standard Webhooks ([docs/webhooks.md](docs/webhooks.md)).
-- **Bring your own identity provider:** any OpenID Connect provider authorizes device enrollment.
+- **Bring your own identity provider:** any OpenID Connect provider signs people in; it is the only
+  sign-in. A passkey on the device is only for approving and for changes to the account.
 
 ## Quick start
 
@@ -120,17 +121,25 @@ report it with `POST /v2/requests/<id>/result`. A service that executes on the a
 **resource server**) checks and consumes the receipt at `/rs/grants/consume`
 ([docs/config.md](docs/config.md#resource-servers)).
 
-## Passkeys and password managers
+## Sign-in and passkeys
+
+Signing in is the identity provider alone: the device gets a token that reads the inbox and denies.
+Approving takes a passkey **on that device** (platform authenticator with user verification; the
+PWA never offers a phone nearby through a QR code). On the first approval the device uses a passkey
+of the account it already has (synced) or creates one there, within 60 minutes of its sign-in (later
+it signs in again first). Creating an agent key, revoking another device or a passkey, and deleting
+the account also take a passkey confirmation ([docs/config.md](docs/config.md#people-and-ownership)).
 
 Not every passkey provider signs by the WebAuthn standard. Some third-party password managers create
-the passkey and pass enrollment (attestation `none` does not check a signature), but every later
-signature fails (`bad_signature`); platform keychains work. Therefore:
+the passkey (attestation `none` does not check a signature), but every later signature fails
+(`bad_signature`); platform keychains work. Therefore:
 
-- enrollment makes a **signature proof** (one more biometric): if the new passkey does not sign
-  correctly, enrollment is undone at once, with a hint to save it in another provider;
-- the provider's AAGUID is stored with the credential and logged at enrollment;
-- signing decisions only offers the passkey enrolled **on that device** (`allowCredentials`);
-- if the device is revoked, the PWA clears its local state and goes back to enrollment.
+- the provider's AAGUID is stored with the credential and logged when it is created;
+- signing only offers the account's live passkeys, as passkeys of this device (`allowCredentials`
+  with the `internal` transport and the `client-device` hint);
+- a passkey that does not sign is reported on the first approval, with the way out: sign this
+  device out, sign in again and create the passkey in the system keychain;
+- if the device is revoked, the PWA clears its local state and goes back to sign-in.
 
 On iOS, without iCloud Keychain turned on (Settings → General → AutoFill & Passwords), the system
 only offers "Other devices" (QR/security key) when creating the passkey.
@@ -144,9 +153,9 @@ only offers "Other devices" (QR/security key) when creating the passkey.
 | `GET /v2/requests/:id?wait=N`, `POST …/cancel`, `POST …/result` | agent | hold and re-ask; cancel; execution result |
 | `POST /mcp` | agent (MCP client) | the same API as MCP tools (Streamable HTTP, stateless) |
 | `POST /rs/grants/consume`, `POST /rs/decisions/:id/result` | resource server | checks and consumes a receipt (exact tool and input, one use per action); reports the result |
-| `/api/*` | PWA / native apps | enrollment (OIDC + passkey), inbox, signed batches, push, devices |
+| `/api/*` | PWA / native apps | sign-in (OIDC), passkey creation and confirmation, inbox, signed batches, push, devices |
 | `GET /api/standing`, `POST /api/standing/:id/revoke` | device (not the watch) | standing approvals: list and revoke |
-| `/api/agent-keys`, `/api/me/delete` | device (not the watch) | the person's agent keys (list, create, revoke); account deletion (fresh passkey assertion) |
+| `/api/agent-keys`, `/api/me/delete` | device (not the watch) | the person's agent keys (list, revoke; create with a passkey confirmation); account deletion (passkey confirmation) |
 | `/api/watch/*`, `POST /api/batches` with `watch_sig` | watch | approve on the wrist: a Secure Enclave key enrolled with the passkey signs the same batch challenge ([docs/watch.md](docs/watch.md)) |
 | `POST /api/decisions/:id/deny` | device or watch | denies without signing (denying grants nothing); same state, events and webhooks as a batch |
 | `GET /.well-known/aval-jwks.json` | anyone | public key of the receipts |

@@ -114,3 +114,6 @@ main.with-bar { padding-bottom: calc(env(safe-area-inset-bottom) + 90px); }
 .key-once textarea { word-break: break-all; }
 .actions input.other { flex: 1; margin-top: 0; }
 .legal { margin-top: 18px; }
+.sheet-bg { position: fixed; inset: 0; z-index: 20; display: flex; align-items: flex-end; background: rgba(0,0,0,.55); }
+.sheet { width: 100%; padding: 16px 16px calc(env(safe-area-inset-bottom) + 16px); background: var(--card); border-top: 1px solid var(--line); border-radius: 16px 16px 0 0; }
+.sheet h2 { margin-top: 0; color: var(--fg); }

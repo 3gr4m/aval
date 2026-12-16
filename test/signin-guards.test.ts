@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Sign-in guards before opening sign-up: a verified e-mail at enrollment (AVAL_REQUIRE_VERIFIED_EMAIL,
+// Sign-in guards before opening sign-up: a verified e-mail at sign-in (AVAL_REQUIRE_VERIFIED_EMAIL,
 // from the id_token or, when it lacks the claim, from userinfo) and the extra CSP sources
 // (AVAL_CSP_SCRIPT_SRC / AVAL_CSP_CONNECT_SRC). A local provider serves discovery, JWKS and userinfo.
 import { createServer, type Server } from "node:http"
@@ -12,6 +12,7 @@ import { oidcVerifier, type OidcConfig } from "../src/server/identity.js"
 import { Policy } from "../src/server/policy.js"
 import { receiptSigner } from "../src/server/receipts.js"
 import { memoryDb } from "./helpers/pglite.js"
+import { createPasskey } from "./helpers/signin.js"
 import { SoftAuthenticator } from "./helpers/softauthn.js"
 
 const ORIGIN = "https://aval.test"
@@ -63,14 +64,16 @@ async function world(oidc: Partial<OidcConfig>, cfg: Partial<AppConfig> = {}) {
     push: { kick() {}, notifyFailed: async () => 0, sendToDevice: async () => 0, allowedEndpoint: () => true },
     pollMs: 20,
   })
-  const post = async (path: string, body: unknown) => {
-    const res = await app.request(path, { method: "POST", headers: { host: RP, "content-type": "application/json" }, body: JSON.stringify(body) })
+  const post = async (path: string, body: unknown, token?: string) => {
+    const headers: Record<string, string> = { host: RP, "content-type": "application/json" }
+    if (token) headers.authorization = `Bearer ${token}`
+    const res = await app.request(path, { method: "POST", headers, body: JSON.stringify(body) })
     return { status: res.status, body: (await res.json()) as Record<string, any> }
   }
   /** The PWA's sign-in: a server nonce ticket, then the id_token minted by the provider with that nonce. */
   const signin = async (sub: string, claims: Record<string, unknown> = {}, extra: Record<string, unknown> = {}) => {
     const s = (await post("/api/signin/start", {})).body
-    return post("/api/enroll/options", { id_token: await idToken(sub, { ...claims, nonce: s.nonce }), ticket: s.ticket, ...extra })
+    return post("/api/signin/finish", { id_token: await idToken(sub, { ...claims, nonce: s.nonce }), ticket: s.ticket, ...extra })
   }
   const count = async (table: string) => Number((await db.query(`SELECT count(*)::int AS n FROM ${table}`)).rows[0]?.n)
   return { app, db, post, signin, count }
@@ -88,17 +91,17 @@ describe("verified e-mail at sign-in", () => {
     for (const t of ["enroll_tickets", "devices", "credentials", "events", "signups"]) expect(await w.count(t), t).toBe(0)
   })
 
-  it("required: a verified e-mail is accepted and the person enrolls", async () => {
+  it("required: a verified e-mail is accepted, the device is signed in and creates its passkey later", async () => {
     const w = await world({ requireVerifiedEmail: true })
     const o = await w.signin("carol", { email_verified: true })
     expect(o.status, JSON.stringify(o.body)).toBe(200)
-    const authn = new SoftAuthenticator(RP, ORIGIN)
-    const v = await w.post("/api/enroll/verify", { ticket: o.body.ticket, response: authn.create(o.body.options.challenge), device_name: "test" })
-    expect(v.status, JSON.stringify(v.body)).toBe(200)
+    expect(o.body.device_token).toBeTruthy()
     expect(await w.count("devices")).toBe(1)
-    // Passkey login of that existing device never asks the provider again.
-    const lo = await w.post("/api/login/options", {})
-    expect(lo.status, JSON.stringify(lo.body)).toBe(200)
+    expect(await w.count("credentials")).toBe(0)
+    // The passkey comes through the device token, without asking the provider again.
+    const v = await createPasskey(w.post, o.body.device_token, new SoftAuthenticator(RP, ORIGIN))
+    expect(v.status, JSON.stringify(v.body)).toBe(200)
+    expect(await w.count("credentials")).toBe(1)
   })
 
   it("the id_token without the claim falls back to userinfo for the same subject", async () => {
@@ -140,7 +143,7 @@ describe("verified e-mail at sign-in", () => {
 describe("OIDC nonce issued by the server (F-4dab902a98)", () => {
   it("a nonce the browser picks is not enough: without the server's ticket the id_token is refused", async () => {
     const w = await world({})
-    const r = await w.post("/api/enroll/options", { id_token: await idToken("carol"), nonce: "n" })
+    const r = await w.post("/api/signin/finish", { id_token: await idToken("carol"), nonce: "n" })
     expect(r.status, JSON.stringify(r.body)).toBe(401)
     expect(r.body.error_description).toMatch(/sign in again/)
     expect(await w.count("enroll_tickets")).toBe(0)
@@ -152,7 +155,7 @@ describe("OIDC nonce issued by the server (F-4dab902a98)", () => {
     const other = (await w.post("/api/signin/start", {})).body
     expect(mine.nonce).not.toBe(other.nonce)
     // A token minted for another sign-in (another nonce) does not open this ticket.
-    const r = await w.post("/api/enroll/options", { id_token: await idToken("carol", { nonce: other.nonce }), ticket: mine.ticket })
+    const r = await w.post("/api/signin/finish", { id_token: await idToken("carol", { nonce: other.nonce }), ticket: mine.ticket })
     expect(r.status, JSON.stringify(r.body)).toBe(401)
     expect(r.body.error_description).toMatch(/nonce/)
   })
@@ -161,107 +164,59 @@ describe("OIDC nonce issued by the server (F-4dab902a98)", () => {
     const w = await world({})
     const s = (await w.post("/api/signin/start", {})).body
     const token = await idToken("carol", { nonce: s.nonce })
-    const first = await w.post("/api/enroll/options", { id_token: token, ticket: s.ticket })
+    const first = await w.post("/api/signin/finish", { id_token: token, ticket: s.ticket })
     expect(first.status, JSON.stringify(first.body)).toBe(200)
-    const again = await w.post("/api/enroll/options", { id_token: token, ticket: s.ticket })
+    const again = await w.post("/api/signin/finish", { id_token: token, ticket: s.ticket })
     expect(again.status, JSON.stringify(again.body)).toBe(401)
     expect(again.body.error_description).toMatch(/already used|expired/)
     // A failed attempt also burns the ticket.
     const t2 = (await w.post("/api/signin/start", {})).body
-    expect((await w.post("/api/enroll/options", { id_token: "garbage", ticket: t2.ticket })).status).toBe(401)
-    expect((await w.post("/api/enroll/options", { id_token: await idToken("carol", { nonce: t2.nonce }), ticket: t2.ticket })).status).toBe(401)
+    expect((await w.post("/api/signin/finish", { id_token: "garbage", ticket: t2.ticket })).status).toBe(401)
+    expect((await w.post("/api/signin/finish", { id_token: await idToken("carol", { nonce: t2.nonce }), ticket: t2.ticket })).status).toBe(401)
   })
 
   it("an expired ticket is refused, and a ticket of another kind does not count", async () => {
     const w = await world({})
     const s = (await w.post("/api/signin/start", {})).body
     await w.db.query("UPDATE enroll_tickets SET expires_at = now() - interval '1 second' WHERE id = $1", [s.ticket])
-    expect((await w.post("/api/enroll/options", { id_token: await idToken("carol", { nonce: s.nonce }), ticket: s.ticket })).status).toBe(401)
-    const lo = (await w.post("/api/login/options", {})).body
-    expect((await w.post("/api/enroll/options", { id_token: await idToken("carol", { nonce: lo.options.challenge }), ticket: lo.ticket })).status).toBe(401)
+    expect((await w.post("/api/signin/finish", { id_token: await idToken("carol", { nonce: s.nonce }), ticket: s.ticket })).status).toBe(401)
+    // a passkey challenge ticket (step-up) is not a sign-in ticket
+    const ok = await w.signin("carol")
+    await createPasskey(w.post, ok.body.device_token, new SoftAuthenticator(RP, ORIGIN))
+    const c = (await w.post("/api/passkey/challenge", { purpose: "agent_key" }, ok.body.device_token)).body
+    expect((await w.post("/api/signin/finish", { id_token: await idToken("carol", { nonce: c.options.challenge }), ticket: c.ticket })).status).toBe(401)
   })
 })
 
-describe("existing signing passkey at sign-in", () => {
-  /** Signs `sub` in and enrolls a new passkey with `authn`; returns the enrollment answer. */
-  const enroll = async (w: Awaited<ReturnType<typeof world>>, sub: string, authn: SoftAuthenticator) => {
-    const o = await w.signin(sub)
-    expect(o.status, JSON.stringify(o.body)).toBe(200)
-    const v = await w.post("/api/enroll/verify", { ticket: o.body.ticket, response: authn.create(o.body.options.challenge), device_name: "first" })
-    expect(v.status, JSON.stringify(v.body)).toBe(200)
-    return v.body
-  }
-
-  it("a person without a passkey gets no existing option", async () => {
+describe("sign-in is the identity provider alone", () => {
+  it("signing in again creates another device and offers no passkey, even when the account has one", async () => {
     const w = await world({})
-    const o = await w.signin("carol")
-    expect(o.status, JSON.stringify(o.body)).toBe(200)
-    expect(o.body.existing).toBeNull()
-    expect(await w.count("enroll_tickets")).toBe(1)
-  })
-
-  it("signing in again offers the account's passkey, and one assertion with it enrolls the device", async () => {
-    const w = await world({})
-    const authn = new SoftAuthenticator(RP, ORIGIN)
-    const first = await enroll(w, "carol", authn)
-    const o = await w.signin("carol")
-    expect(o.status, JSON.stringify(o.body)).toBe(200)
-    expect(o.body.existing.options.allowCredentials.map((c: { id: string }) => c.id)).toEqual([authn.id])
-    expect(o.body.existing.options.userVerification).toBe("required")
-    const v = await w.post("/api/login/verify", { ticket: o.body.existing.ticket, response: authn.get(o.body.existing.options.challenge), device_name: "second" })
-    expect(v.status, JSON.stringify(v.body)).toBe(200)
-    expect(v.body.credential_id).toBe(authn.id)
-    expect(v.body.device_token).not.toBe(first.device_token)
-    const dev = (await w.db.query<{ subject: string; name: string }>("SELECT subject, name FROM devices WHERE id = $1", [v.body.device_id])).rows[0]
-    expect(dev).toEqual({ subject: "carol", name: "second" })
-    // No new passkey was created.
+    const first = await w.signin("carol")
+    await createPasskey(w.post, first.body.device_token, new SoftAuthenticator(RP, ORIGIN))
+    const again = await w.signin("carol")
+    expect(again.status, JSON.stringify(again.body)).toBe(200)
+    expect(Object.keys(again.body).sort()).toEqual(["device_id", "device_token"])
+    expect(again.body.device_token).not.toBe(first.body.device_token)
     expect(await w.count("credentials")).toBe(1)
-    // The ticket is single use.
-    const again = await w.post("/api/login/verify", { ticket: o.body.existing.ticket, response: authn.get(o.body.existing.options.challenge), device_name: "third" })
-    expect(again.status).toBe(400)
-    expect(again.body.error).toBe("invalid_ticket")
   })
 
-  it("the sign-in's ticket takes only a passkey of the account that signed in", async () => {
-    const w = await world({})
-    const carol = new SoftAuthenticator(RP, ORIGIN)
-    const mallory = new SoftAuthenticator(RP, ORIGIN)
-    await enroll(w, "carol", carol)
-    await enroll(w, "mallory", mallory)
-    const devices = await w.count("devices")
-    const o = await w.signin("carol")
-    const v = await w.post("/api/login/verify", { ticket: o.body.existing.ticket, response: mallory.get(o.body.existing.options.challenge), device_name: "x" })
-    expect(v.status, JSON.stringify(v.body)).toBe(401)
-    expect(v.body.error_description).toMatch(/another account/)
-    expect(await w.count("devices")).toBe(devices)
-  })
-
-  it("a revoked passkey is neither offered nor accepted", async () => {
-    const w = await world({})
-    const authn = new SoftAuthenticator(RP, ORIGIN)
-    await enroll(w, "carol", authn)
-    const before = await w.signin("carol")
-    await w.db.query("UPDATE credentials SET revoked_at = now() WHERE id = $1", [authn.id])
-    const after = await w.signin("carol")
-    expect(after.status, JSON.stringify(after.body)).toBe(200)
-    expect(after.body.existing).toBeNull()
-    // An option issued before the revocation does not bring it back.
-    const v = await w.post("/api/login/verify", { ticket: before.body.existing.ticket, response: authn.get(before.body.existing.options.challenge), device_name: "x" })
-    expect(v.status, JSON.stringify(v.body)).toBe(401)
-    expect(v.body.error).toBe("unknown_credential")
-  })
-
-  it("a refused sign-in offers nothing", async () => {
+  it("a refused sign-in creates nothing", async () => {
     const w = await world({ requireVerifiedEmail: true })
-    const authn = new SoftAuthenticator(RP, ORIGIN)
     const o = await w.signin("carol", { email_verified: true })
-    await w.post("/api/enroll/verify", { ticket: o.body.ticket, response: authn.create(o.body.options.challenge), device_name: "first" })
     const tickets = await w.count("enroll_tickets")
     const r = await w.signin("carol", { email_verified: false })
     expect(r.status).toBe(403)
-    expect(r.body.existing).toBeUndefined()
+    expect(r.body.device_token).toBeUndefined()
     // Only the sign-in's own nonce ticket came and went.
     expect(await w.count("enroll_tickets")).toBe(tickets)
+    expect(await w.count("devices")).toBe(1)
+    expect(o.status).toBe(200)
+  })
+
+  it("the old passkey sign-in routes are gone", async () => {
+    const w = await world({})
+    for (const path of ["/api/enroll/options", "/api/enroll/verify", "/api/login/options", "/api/login/verify", "/api/me/delete/options"])
+      expect((await w.post(path, {})).status, path).toBe(401)
   })
 })
 

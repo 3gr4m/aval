@@ -5,6 +5,7 @@ import { startAuthentication } from "@simplewebauthn/browser"
 import { batchChallengeB64, buildGranted, grantedHash, requestHash } from "../core/aval"
 import type { BatchItem, DecisionView, Draft, Granted } from "../core/types"
 import { api, ApiError, Offline } from "./api"
+import { allowList, NeedPasskey, rememberPasskey, type Allowed } from "./passkey"
 import { delDraft, delOutbox, kv, outbox, putOutbox, saveDecisions, type OutboxBatch } from "./store"
 
 /** Everything signing needs, computed BEFORE the tap (on iOS, Face ID must be called directly from the gesture). */
@@ -13,19 +14,13 @@ export interface Prepared {
   sent: { id: string; granted: Granted }[]
   challenge: string
   rpId: string
-  allow: { id: string; transports: string[] }[]
-}
-
-/**
- * Only the passkey enrolled on THIS device (id saved at enrollment/sign-in). Without this, the system
- * or a password manager may offer another passkey for the same site, and the signature would not
- * match.
- */
-async function allowedCredential(): Promise<{ id: string; transports: string[] }[]> {
-  const mine = await kv.get<string>("credential_id")
-  const all = (await kv.get<{ id: string; transports: string[] }[]>("credentials")) ?? []
-  if (!mine) return all
-  return [all.find((c) => c.id === mine) ?? { id: mine, transports: ["internal"] }]
+  /**
+   * The account's live passkeys, on this device only (never a phone nearby): another passkey for the
+   * same site that the server does not know would not verify. Empty: the account has none yet.
+   */
+  allow: Allowed[]
+  /** Whether this device already approved with one of them (otherwise the first approval may need a new one). */
+  local: boolean
 }
 
 export async function prepareBatch(entries: { view: DecisionView; draft: Draft }[]): Promise<Prepared> {
@@ -42,21 +37,35 @@ export async function prepareBatch(entries: { view: DecisionView; draft: Draft }
     sent,
     challenge: await batchChallengeB64(items),
     rpId: (await kv.get<{ rp_id: string }>("config"))?.rp_id ?? location.hostname,
-    allow: await allowedCredential(),
+    allow: await allowList(),
+    local: !!(await kv.get<string>("credential_id")),
   }
 }
 
-/** Signs the prepared batch: the FIRST thing is the Face ID prompt (no await before it). */
+/**
+ * Signs the prepared batch: the FIRST thing is the Face ID prompt (no await before it). Throws
+ * NeedPasskey when this device has no passkey of the account to sign with (the caller offers creating one).
+ */
 export async function signPrepared(p: Prepared): Promise<OutboxBatch> {
-  const webauthn = await startAuthentication({
-    optionsJSON: {
-      challenge: p.challenge,
-      rpId: p.rpId,
-      allowCredentials: p.allow.map((c) => ({ id: c.id, type: "public-key", transports: c.transports as AuthenticatorTransport[] })),
-      userVerification: "required",
-      timeout: 120_000,
-    },
-  })
+  if (!p.allow.length) throw new NeedPasskey("none")
+  let webauthn
+  try {
+    webauthn = await startAuthentication({
+      optionsJSON: {
+        challenge: p.challenge,
+        rpId: p.rpId,
+        allowCredentials: p.allow.map((c) => ({ id: c.id, type: "public-key", transports: c.transports as AuthenticatorTransport[] })),
+        userVerification: "required",
+        timeout: 120_000,
+        hints: ["client-device"],
+      },
+    })
+  } catch (e) {
+    // Never approved here yet: cancelled, or no passkey of the account on this device.
+    if ((e as Error).name === "NotAllowedError" && !p.local) throw new NeedPasskey("not_here")
+    throw e
+  }
+  await rememberPasskey(webauthn.id)
   const batch: OutboxBatch = { id: `L-${Date.now()}`, created_at: new Date().toISOString(), items: p.sent, webauthn, status: "queued", tries: 0 }
   await putOutbox(batch)
   for (const id of p.ids) await delDraft(id)
@@ -116,7 +125,6 @@ export interface FlushResult {
 /** Sends the outbox. Offline, it stops at the first error and leaves everything queued. */
 export async function flushOutbox(): Promise<FlushResult> {
   const out: FlushResult = { sent: 0, late: [], errors: [] }
-  const mine = await kv.get<string>("credential_id")
   for (const b of await outbox()) {
     if (b.webauthn === null) {
       // Denials (no signature): one call per request.
@@ -133,12 +141,6 @@ export async function flushOutbox(): Promise<FlushResult> {
         await putOutbox({ ...b, status: "error", error: msg, tries: b.tries + 1 })
         out.errors.push(msg)
       }
-      continue
-    }
-    // A batch signed by another passkey (from an earlier enrollment) can never pass: discard it automatically.
-    if (mine && (b.webauthn as { id?: string })?.id !== mine) {
-      await delOutbox(b.id)
-      out.errors.push("old batch (passkey from another enrollment) discarded; approve again")
       continue
     }
     try {

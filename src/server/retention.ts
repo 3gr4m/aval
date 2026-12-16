@@ -21,7 +21,7 @@ export interface RetentionCounts {
  * 2. requests in a final state (by `decided_at`, `expires_at` and `executed_at`), with their events,
  *    receipts (`grants`, `grant_uses`), callback and webhook deliveries;
  * 3. signed batches none of whose requests remain, delivered or dead webhook deliveries, and
- *    instance events not tied to a request (enrollments, logins, agent keys…).
+ *    instance events not tied to a request (sign-ins, passkeys, agent keys…).
  */
 export async function purgeRetention(db: Db, days: number, opts: { batchSize?: number; maxBatches?: number; now?: Date } = {}): Promise<RetentionCounts | null> {
   const size = opts.batchSize ?? 500

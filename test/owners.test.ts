@@ -21,6 +21,7 @@ import { createEmitter, parseWebhooks, verify } from "../src/server/webhooks.js"
 import { insertLegacy, LEGACY_DETAILS } from "./helpers/legacy.js"
 import { memoryDb } from "./helpers/pglite.js"
 import { SoftAuthenticator } from "./helpers/softauthn.js"
+import { confirmWithPasskey, createPasskey, enrollWithPasskey, signIn, type Post } from "./helpers/signin.js"
 
 const ORIGIN = "https://aval.test"
 const RP = "aval.test"
@@ -52,13 +53,15 @@ async function call(app: App, method: string, path: string, opts: { body?: unkno
   return { status: res.status, body }
 }
 
+const poster = (app: App): Post => (path, body, token) => call(app, "POST", path, { body, token })
+
 async function enroll(app: App, sub: string, authn = new SoftAuthenticator(RP, ORIGIN)): Promise<Person> {
-  const o = await call(app, "POST", "/api/enroll/options", { body: { id_token: `id:${sub}`, ticket: (await call(app, "POST", "/api/signin/start", { body: {} })).body.ticket } })
-  expect(o.status, JSON.stringify(o.body)).toBe(200)
-  const v = await call(app, "POST", "/api/enroll/verify", { body: { ticket: o.body.ticket, response: authn.create(o.body.options.challenge), device_name: sub } })
-  expect(v.status, JSON.stringify(v.body)).toBe(200)
-  return { sub, authn, token: v.body.device_token, deviceId: v.body.device_id }
+  const v = await enrollWithPasskey(poster(app), `id:${sub}`, authn)
+  return { sub, authn, token: v.device_token, deviceId: v.device_id }
 }
+
+/** A passkey confirmation of `p` (from their device) for one sensitive action: fields for its body. */
+const confirm = (w: { app: App }, p: Person | { token: string; authn: SoftAuthenticator }, purpose: string) => confirmWithPasskey(poster(w.app), p.token, purpose, p.authn)
 
 /** A fresh instance (own database) with alice and bob enrolled; env credentials belong to alice. */
 async function world(cfg: Partial<AppConfig> = {}, extra: Partial<Deps> = {}) {
@@ -99,7 +102,7 @@ async function inbox(w: World, p: Person): Promise<DecisionView[]> {
 }
 
 async function newKey(w: World, p: Person, name: string): Promise<{ id: string; secret: string }> {
-  const r = await w.as(p)("POST", "/api/agent-keys", { name })
+  const r = await w.as(p)("POST", "/api/agent-keys", { name, ...(await confirm(w, p, "agent_key")) })
   expect(r.status, JSON.stringify(r.body)).toBe(201)
   return r.body as { id: string; secret: string }
 }
@@ -228,11 +231,12 @@ describe("ownership: devices, standing approvals, keys", () => {
     expect(list.body.mcp_url).toBe(`https://${INT}/mcp`)
     expect((await w.as(w.alice)("GET", "/api/agent-keys")).body.keys).toEqual([])
     expect((await w.as(w.alice)("POST", `/api/agent-keys/${k.id}/revoke`, {})).status).toBe(404)
-    expect((await w.as(w.bob)("POST", "/api/agent-keys", { name: "claude-code" })).status).toBe(409)
+    expect((await w.as(w.bob)("POST", "/api/agent-keys", { name: "other" })).body.error).toBe("passkey_required") // a device token alone does not create keys
+    expect((await w.as(w.bob)("POST", "/api/agent-keys", { name: "claude-code", ...(await confirm(w, w.bob, "agent_key")) })).status).toBe(409)
     expect((await w.as(w.bob)("POST", "/api/agent-keys", { name: "agent-one" })).status).toBe(400) // env credential name
     expect((await w.as(w.bob)("POST", "/api/agent-keys", { name: "gw" })).status).toBe(400) // resource server name
     expect((await w.as(w.bob)("POST", "/api/agent-keys", { name: "Bad Name!" })).status).toBe(400)
-    expect((await w.as(w.alice)("POST", "/api/agent-keys", { name: "claude-code" })).status).toBe(201) // names are per person
+    expect((await w.as(w.alice)("POST", "/api/agent-keys", { name: "claude-code", ...(await confirm(w, w.alice, "agent_key")) })).status).toBe(201) // names are per person
     // stored hashed only
     expect((await w.db.query("SELECT 1 FROM agent_credentials WHERE secret_sha256 = $1", [k.secret])).rows).toHaveLength(0)
     expect((await w.as(k.secret)("GET", "/v2/requests")).status).toBe(200)
@@ -589,13 +593,17 @@ describe("people management", () => {
     const aliceReq = await open(w, SECRET, job("Alice's"))
     const bob = w.as(w.bob)
     // wrong person's passkey, missing ticket, ticket of another person
-    const o = await bob("POST", "/api/me/delete/options", {})
+    const o = await bob("POST", "/api/passkey/challenge", { purpose: "delete_account" })
     expect(o.status).toBe(200)
     expect((await bob("POST", "/api/me/delete", { ticket: o.body.ticket, webauthn: w.alice.authn.get(o.body.options.challenge) })).status).toBe(401)
-    expect((await bob("POST", "/api/me/delete", { ticket: "nope", webauthn: w.bob.authn.get("x") })).status).toBe(400)
-    const aliceTicket = await w.as(w.alice)("POST", "/api/me/delete/options", {})
-    expect((await bob("POST", "/api/me/delete", { ticket: aliceTicket.body.ticket, webauthn: w.bob.authn.get(aliceTicket.body.options.challenge) })).status).toBe(400)
-    const o2 = await bob("POST", "/api/me/delete/options", {})
+    expect((await bob("POST", "/api/me/delete", { ticket: o.body.ticket, webauthn: w.bob.authn.get(o.body.options.challenge) })).body.error).toBe("passkey_required") // used up by the failed try
+    expect((await bob("POST", "/api/me/delete", { ticket: "nope", webauthn: w.bob.authn.get("x") })).body.error).toBe("passkey_required")
+    expect((await bob("POST", "/api/me/delete", {})).body.error).toBe("passkey_required")
+    const aliceTicket = await w.as(w.alice)("POST", "/api/passkey/challenge", { purpose: "delete_account" })
+    expect((await bob("POST", "/api/me/delete", { ticket: aliceTicket.body.ticket, webauthn: w.bob.authn.get(aliceTicket.body.options.challenge) })).body.error).toBe("passkey_required")
+    const otherPurpose = await bob("POST", "/api/passkey/challenge", { purpose: "agent_key" })
+    expect((await bob("POST", "/api/me/delete", { ticket: otherPurpose.body.ticket, webauthn: w.bob.authn.get(otherPurpose.body.options.challenge) })).body.error).toBe("passkey_required")
+    const o2 = await bob("POST", "/api/passkey/challenge", { purpose: "delete_account" })
     const d = await bob("POST", "/api/me/delete", { ticket: o2.body.ticket, webauthn: w.bob.authn.get(o2.body.options.challenge) })
     expect(d.status, JSON.stringify(d.body)).toBe(200)
     expect(d.body.deleted).toMatchObject({ decisions: 1, devices: 1, passkeys: 1, agent_keys: 1 })
@@ -657,46 +665,59 @@ describe("migration", () => {
 
 // ───────────── revocation holds (security review of 2026-12) ─────────────
 
-/** A passkey login on a new context (e.g. a second phone with the synced passkey): returns its device token. */
-async function passkeyLogin(w: World, authn: SoftAuthenticator) {
-  const o = await call(w.app, "POST", "/api/login/options", { body: {} })
-  return call(w.app, "POST", "/api/login/verify", { body: { ticket: o.body.ticket, response: authn.get(o.body.options.challenge), device_name: "other" } })
+/**
+ * Another device of `p` with the same (synced) passkey: it signs in with the provider and its first
+ * use of the passkey binds it there. Returns its sign-in answer (device token and id).
+ */
+async function otherDevice(w: World, p: Person, authn = p.authn) {
+  const s = await signIn(poster(w.app), `id:${p.sub}`)
+  expect(s.status, JSON.stringify(s.body)).toBe(200)
+  const c = await createPasskey(poster(w.app), s.body.device_token, authn)
+  return { ...s, passkey: c }
 }
 
 describe("revoking a lost device's passkey (F-9ee3178e6e)", () => {
-  it("the passkey no longer signs in anywhere; enrolling again needs the provider and a new key", async () => {
+  it("the passkey no longer approves anywhere; a new one needs a new sign-in and a new key", async () => {
     const w = await world()
-    const thief = await passkeyLogin(w, w.bob.authn) // the same synced passkey on a stolen phone
-    expect(thief.status, JSON.stringify(thief.body)).toBe(200)
-    // a plain revoke (as before) leaves the passkey: the holder mints a new device token
-    expect((await w.as(w.bob)("POST", `/api/devices/${thief.body.device_id}/revoke`, {})).status).toBe(200)
-    const again = await passkeyLogin(w, w.bob.authn)
-    expect(again.status).toBe(200)
-    // revoked as lost: the passkey and every passkey device using it (this one too: same passkey)
-    const r = await w.as(w.bob)("POST", `/api/devices/${again.body.device_id}/revoke`, { revoke_passkey: true })
+    const bobKey = await newKey(w, w.bob, "laptop")
+    const thief = await otherDevice(w, w.bob) // the same synced passkey on a stolen phone
+    expect(thief.passkey.status, JSON.stringify(thief.passkey.body)).toBe(200)
+    // revoking another device takes the passkey
+    expect((await w.as(w.bob)("POST", `/api/devices/${thief.body.device_id}/revoke`, {})).body.error).toBe("passkey_required")
+    // a plain revoke signs that device out and leaves the passkey: bob still approves with it
+    expect((await w.as(w.bob)("POST", `/api/devices/${thief.body.device_id}/revoke`, await confirm(w, w.bob, "revoke_device"))).status).toBe(200)
+    expect((await w.as(thief.body.device_token)("GET", "/api/inbox")).status).toBe(401)
+    expect((await confirm(w, w.bob, "agent_key")).ticket).toBeTruthy()
+    const again = await otherDevice(w, w.bob)
+    // revoked as lost: the passkey and every device approving with it (bob's own too: same passkey)
+    const r = await w.as(w.bob)("POST", `/api/devices/${again.body.device_id}/revoke`, { revoke_passkey: true, ...(await confirm(w, w.bob, "revoke_device")) })
     expect(r.status, JSON.stringify(r.body)).toBe(200)
     expect(r.body).toMatchObject({ passkey_revoked: true })
     expect(r.body.devices).toEqual(expect.arrayContaining([again.body.device_id, w.bob.deviceId]))
-    expect((await passkeyLogin(w, w.bob.authn)).status).toBe(401)
     expect((await w.as(w.bob)("GET", "/api/inbox")).status).toBe(401)
     expect((await w.as(again.body.device_token)("GET", "/api/inbox")).status).toBe(401)
-    // the same key cannot be enrolled back through the provider either
-    const o = await call(w.app, "POST", "/api/enroll/options", { body: { id_token: "id:bob", ticket: (await call(w.app, "POST", "/api/signin/start", { body: {} })).body.ticket } })
-    const same = await call(w.app, "POST", "/api/enroll/verify", { body: { ticket: o.body.ticket, response: w.bob.authn.create(o.body.options.challenge), device_name: "bob" } })
+    // bob signs in again: the account has no passkey left, and the old key approves nothing
+    const back = await signIn(poster(w.app), "id:bob")
+    expect((await w.as(back.body.device_token)("POST", "/api/passkey/challenge", { purpose: "agent_key" })).body.error).toBe("no_passkey")
+    const req = await open(w, bobKey.secret, job("Bob's deploy"))
+    expect((await approve(w, { ...w.bob, token: back.body.device_token }, [req])).status).toBe(401)
+    // the same key cannot be created back either
+    const same = await createPasskey(poster(w.app), back.body.device_token, w.bob.authn)
     expect(same.status).toBe(409)
     expect(same.body.error).toBe("passkey_revoked")
     // a new key (same credential id, as a provider that replaces the key in place) lifts it; the old key stays out
     const fresh = new SoftAuthenticator(RP, ORIGIN)
     ;(fresh as unknown as { credentialId: Uint8Array }).credentialId = w.bob.authn.credentialId
-    const bob2 = await enroll(w.app, "bob", fresh)
-    expect((await w.as(bob2)("GET", "/api/inbox")).status).toBe(200)
-    expect((await passkeyLogin(w, w.bob.authn)).status).toBe(401)
-    expect((await passkeyLogin(w, fresh)).status).toBe(200)
+    expect((await createPasskey(poster(w.app), back.body.device_token, fresh)).status).toBe(200)
+    const c = await w.as(back.body.device_token)("POST", "/api/passkey/challenge", { purpose: "agent_key" })
+    expect((await w.as(back.body.device_token)("POST", "/api/agent-keys", { name: "k1", ticket: c.body.ticket, webauthn: w.bob.authn.get(c.body.options.challenge) })).status).toBe(401)
+    expect((await w.as(back.body.device_token)("POST", "/api/agent-keys", { name: "k1", ...(await confirm(w, { token: back.body.device_token, authn: fresh }, "agent_key")) })).status).toBe(201)
   })
 
   it("a revoked passkey cannot approve, pair a watch or delete the account from a device still holding a token", async () => {
     const w = await world()
     const req = await open(w, SECRET, job("Alice's deploy"))
+    const d = await w.as(w.alice)("POST", "/api/passkey/challenge", { purpose: "delete_account" }) // asked before the revocation
     // the passkey is revoked out of band (another session revoked it, the device row survived)
     await w.db.query("UPDATE credentials SET revoked_at = now() WHERE subject = 'alice'")
     expect((await approve(w, w.alice, [req])).status).toBe(401)
@@ -705,13 +726,15 @@ describe("revoking a lost device's passkey (F-9ee3178e6e)", () => {
     const l = await w.as(w.alice)("POST", "/api/watch/enroll/lookup", { code: s.body.code })
     const challenge = await watchEnrollChallengeB64(s.body.code, l.body.public_key_sha256)
     expect((await w.as(w.alice)("POST", "/api/watch/enroll/approve", { code: s.body.code, webauthn: w.alice.authn.get(challenge) })).status).toBe(401)
-    const d = await w.as(w.alice)("POST", "/api/me/delete/options", {})
     expect((await w.as(w.alice)("POST", "/api/me/delete", { ticket: d.body.ticket, webauthn: w.alice.authn.get(d.body.options.challenge) })).status).toBe(401)
+    expect((await w.as(w.alice)("POST", "/api/passkey/challenge", { purpose: "delete_account" })).body.error).toBe("no_passkey")
+    // nor create one from that device token: its window closed with its first passkey (a new sign-in opens one)
+    expect((await createPasskey(poster(w.app), w.alice.token, new SoftAuthenticator(RP, ORIGIN))).body.error).toBe("signin_required")
     expect((await w.db.query<{ state: string }>("SELECT state FROM decisions WHERE id = $1", [req])).rows[0]?.state).toBe("delivered") // shown, never approved
   })
 })
 
-describe("passkey sign-in racing a revocation or an account deletion (X-8f19117df1)", () => {
+describe("passkey use racing a revocation or an account deletion (X-8f19117df1)", () => {
   /** The passkey disappears between the route's read and its transaction (the deletion commits in between). */
   function deleteOnCredentialUpdate(w: World, subject: string) {
     const tx = w.db.tx
@@ -725,13 +748,14 @@ describe("passkey sign-in racing a revocation or an account deletion (X-8f19117d
     return () => (w.db.tx = tx)
   }
 
-  it("login: no device is created for a passkey that is gone", async () => {
+  it("batch: nothing is approved with a passkey that is gone", async () => {
     const w = await world()
+    const req = await open(w, (await newKey(w, w.bob, "k")).secret, job("Bob's"))
     const restore = deleteOnCredentialUpdate(w, "bob")
-    const r = await passkeyLogin(w, w.bob.authn)
+    const r = await approve(w, w.bob, [req])
     restore()
     expect(r.status).toBe(401)
-    expect((await w.db.query("SELECT 1 FROM devices WHERE subject = 'bob' AND revoked_at IS NULL AND id <> $1", [w.bob.deviceId])).rows).toHaveLength(0)
+    expect((await w.db.query<{ state: string }>("SELECT state FROM decisions WHERE id = $1", [req])).rows[0]?.state).not.toBe("approved")
   })
 
   it("watch approval: no watch is created for a passkey that is gone", async () => {
@@ -802,16 +826,16 @@ describe("revoking an agent key ends what it could still get (X-b5aaf88ad8, X-09
 describe("revoking a lost device can take its agent keys along (X-217ed5f079)", () => {
   it("lists the device that created each key and revokes those keys on request", async () => {
     const w = await world()
-    const other = await passkeyLogin(w, w.bob.authn)
+    const other = await otherDevice(w, w.bob)
     const lost = other.body.device_token as string
-    const k = await w.as(lost)("POST", "/api/agent-keys", { name: "from-lost" })
+    const k = await w.as(lost)("POST", "/api/agent-keys", { name: "from-lost", ...(await confirm(w, { token: lost, authn: w.bob.authn }, "agent_key")) })
     expect(k.status).toBe(201)
     const mine = await newKey(w, w.bob, "mine")
     const list = (await w.as(w.bob)("GET", "/api/agent-keys")).body.keys as { id: string; created_by: { device_id: string } | null }[]
     expect(list.find((x) => x.id === k.body.id)?.created_by?.device_id).toBe(other.body.device_id)
     expect(list.find((x) => x.id === mine.id)?.created_by?.device_id).toBe(w.bob.deviceId)
     const req = await open(w, k.body.secret, job("From the lost device"))
-    const r = await w.as(w.bob)("POST", `/api/devices/${other.body.device_id}/revoke`, { revoke_agent_keys: true })
+    const r = await w.as(w.bob)("POST", `/api/devices/${other.body.device_id}/revoke`, { revoke_agent_keys: true, ...(await confirm(w, w.bob, "revoke_device")) })
     expect(r.status, JSON.stringify(r.body)).toBe(200)
     expect(r.body.agent_keys_revoked).toBe(1)
     expect((await w.as(k.body.secret)("GET", "/v2/requests")).status).toBe(401)

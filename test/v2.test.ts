@@ -20,6 +20,7 @@ import { verify } from "../src/server/webhooks.js"
 import { insertLegacy, LEGACY_DETAILS } from "./helpers/legacy.js"
 import { memoryDb } from "./helpers/pglite.js"
 import { SoftAuthenticator } from "./helpers/softauthn.js"
+import { enrollWithPasskey } from "./helpers/signin.js"
 
 const ORIGIN = "https://aval.test"
 const RP = "aval.test"
@@ -135,10 +136,7 @@ beforeAll(async () => {
   strictApp = createApp({ ...base, cfg })
   deliverer = createCallbackDeliverer({ db, receipts: createReceipts(db, signer), allowPrivate: true })
 
-  const o = await call(app, "POST", "/api/enroll/options", { body: { id_token: "id-token-ok", ticket: (await call(app, "POST", "/api/signin/start", { body: {} })).body.ticket } })
-  const v = await call(app, "POST", "/api/enroll/verify", { body: { ticket: o.body.ticket, response: authn.create(o.body.options.challenge), device_name: "iPhone" } })
-  expect(v.status, JSON.stringify(v.body)).toBe(200)
-  deviceToken = v.body.device_token
+  deviceToken = (await enrollWithPasskey((path, body, token) => call(app, "POST", path, { body, token }), "id-token-ok", authn)).device_token
 })
 
 afterAll(() => new Promise<void>((r) => receiver.close(() => r())))

@@ -14,7 +14,7 @@ There is no instance configuration for it: a watch client only needs the server 
 |---|---|---|
 | 1 | watch | creates the Secure Enclave key; `POST /api/watch/enroll/start {public_key, name}` (open, at most 20 pending, 10 min) → `{ticket, code, fingerprint}`; shows the 6-digit code and the key fingerprint |
 | 2 | PWA, Settings → Watch | `POST /api/watch/enroll/lookup {code}` (device token) → `{name, public_key_sha256, fingerprint}`; the owner compares the fingerprint with the watch |
-| 3 | PWA | the passkey of this device signs `sha256(JCS({purpose: "aval-watch-enroll", code, public_key_sha256}))`; `POST /api/watch/enroll/approve {code, webauthn}` creates the watch device (`kind = 'watch'`, its public key, the assertion as enrollment proof) |
+| 3 | PWA | a passkey of the account on this device (the one it approves with, or created there on this first use) signs `sha256(JCS({purpose: "aval-watch-enroll", code, public_key_sha256}))`; `POST /api/watch/enroll/approve {code, webauthn}` creates the watch device (`kind = 'watch'`, its public key, the assertion as enrollment proof) |
 | 4 | watch | `POST /api/watch/enroll/poll {ticket, sig}`, `sig` = ES256 over `"aval-watch-poll\n" + ticket` (proof of possession) → `{status: "pending"}` or, once, `{status: "approved", device_token}` |
 
 `public_key` is the raw X9.63 key (`0x04 || X || Y`, base64url); `public_key_sha256` is the

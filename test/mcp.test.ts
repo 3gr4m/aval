@@ -18,6 +18,7 @@ import { Policy } from "../src/server/policy.js"
 import { receiptSigner } from "../src/server/receipts.js"
 import { memoryDb } from "./helpers/pglite.js"
 import { SoftAuthenticator } from "./helpers/softauthn.js"
+import { enrollWithPasskey } from "./helpers/signin.js"
 
 const ORIGIN = "https://aval.test"
 const RP = "aval.test"
@@ -125,10 +126,7 @@ beforeAll(async () => {
     })
   })
 
-  const o = await call("POST", "/api/enroll/options", { body: { id_token: "id-token-ok", ticket: (await call("POST", "/api/signin/start", { body: {} })).body.ticket } })
-  const v = await call("POST", "/api/enroll/verify", { body: { ticket: o.body.ticket, response: authn.create(o.body.options.challenge), device_name: "iPhone" } })
-  expect(v.status, JSON.stringify(v.body)).toBe(200)
-  deviceToken = v.body.device_token
+  deviceToken = (await enrollWithPasskey((path, body, token) => call("POST", path, { body, token }), "id-token-ok", authn)).device_token
 })
 
 afterAll(async () => {

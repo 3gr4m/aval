@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Limits for the routes anyone can call (no credential yet): client address, a per-address rate
-// limit, and the periodic purge of expired enrollment and login tickets.
+// limit, and the periodic purge of expired sign-in and passkey tickets.
 import { isIP } from "node:net"
 import { getConnInfo } from "@hono/node-server/conninfo"
 import type { Context } from "hono"

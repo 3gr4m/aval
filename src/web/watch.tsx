@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Settings → Watch: enroll a watch (the code it shows + this device's passkey). Listing and revoking
+// Settings → Watch: enroll a watch (the code it shows + a passkey of the account on this device). Listing and revoking
 // live in the generic device list (Settings → Devices).
 // The passkey signs sha256(JCS({purpose, code, public_key_sha256})), i.e. exactly the key whose
 // fingerprint is on screen (and on the watch).
 import { useEffect, useState } from "preact/hooks"
 import { startAuthentication } from "@simplewebauthn/browser"
 import { watchEnrollChallengeB64 } from "../core/aval"
+import { usePasskeyEpoch } from "./cards"
 import { api, ApiError } from "./api"
+import { allowList, rememberPasskey, requestPasskeySetup } from "./passkey"
 import { kv } from "./store"
 
 interface Lookup { name: string; public_key_sha256: string; fingerprint: string }
@@ -21,26 +23,31 @@ export function WatchSettings({ onMsg, onEnrolled }: { onMsg: (m: string) => voi
   const [opts, setOpts] = useState<any>(null)
   const [busy, setBusy] = useState(false)
   const [err, setErr] = useState<string | null>(null)
+  const epoch = usePasskeyEpoch()
 
   const reset = () => { setStep("idle"); setCode(""); setFound(null); setErr(null) }
 
   useEffect(() => {
     setOpts(null)
+    setErr(null)
     if (!found) return
     void (async () => {
-      const mine = await kv.get<string>("credential_id")
-      const creds = (await kv.get<{ id: string; transports: string[] }[]>("credentials")) ?? []
-      const cred = creds.find((c) => c.id === mine) ?? (mine ? { id: mine, transports: ["internal"] } : null)
-      if (!cred) throw new Error("this device's passkey is unknown; sync and try again")
+      // Any live passkey of the account on this device (never a phone nearby); none yet: create it first.
+      const allow = await allowList()
+      if (!allow.length) {
+        requestPasskeySetup("none")
+        throw new Error("Pairing a watch takes a passkey on this device: create it, then confirm again.")
+      }
       setOpts({
         challenge: await watchEnrollChallengeB64(code, found.public_key_sha256),
         rpId: (await kv.get<{ rp_id: string }>("config"))?.rp_id ?? location.hostname,
-        allowCredentials: [{ id: cred.id, type: "public-key", transports: cred.transports as AuthenticatorTransport[] }],
+        allowCredentials: allow.map((c) => ({ id: c.id, type: "public-key", transports: c.transports as AuthenticatorTransport[] })),
         userVerification: "required",
         timeout: 120_000,
+        hints: ["client-device"],
       })
     })().catch((e) => setErr(errText(e)))
-  }, [found])
+  }, [found, epoch])
 
   const lookup = async () => {
     setBusy(true)
@@ -60,7 +67,14 @@ export function WatchSettings({ onMsg, onEnrolled }: { onMsg: (m: string) => voi
     setBusy(true)
     setErr(null)
     try {
-      const webauthn = await startAuthentication({ optionsJSON: opts })
+      let webauthn
+      try {
+        webauthn = await startAuthentication({ optionsJSON: opts })
+      } catch (e) {
+        if ((e as Error).name === "NotAllowedError" && !(await kv.get<string>("credential_id"))) requestPasskeySetup("not_here")
+        throw e
+      }
+      await rememberPasskey(webauthn.id)
       await api("/api/watch/enroll/approve", { body: { code, webauthn } })
       onMsg(`Watch enrolled: ${found.name}.`)
       reset()

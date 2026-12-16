@@ -18,6 +18,7 @@ import { CALLBACK_NO_ANSWER_ATTEMPTS, createCallbackDeliverer } from "../src/ser
 import { createReceipts, receiptSigner } from "../src/server/receipts.js"
 import { memoryDb } from "./helpers/pglite.js"
 import { SoftAuthenticator } from "./helpers/softauthn.js"
+import { confirmWithPasskey, createPasskey, enrollWithPasskey, signIn, type Post } from "./helpers/signin.js"
 
 const ORIGIN = "https://aval.test"
 const RP = "aval.test"
@@ -49,17 +50,13 @@ async function call(app: App, method: string, path: string, opts: { body?: unkno
   return { status: res.status, body, headers: res.headers }
 }
 
-const enrollOptions = async (app: App, sub: string, ip?: string) => call(app, "POST", "/api/enroll/options", { body: { id_token: `id:${sub}`, ticket: (await call(app, "POST", "/api/signin/start", { body: {}, ip })).body.ticket }, ip })
-const enrollVerify = (app: App, ticket: string, challenge: string, authn: SoftAuthenticator, ip?: string) =>
-  call(app, "POST", "/api/enroll/verify", { body: { ticket, response: authn.create(challenge), device_name: "test" }, ip })
+const poster = (app: App, ip?: string): Post => (path, body, token) => call(app, "POST", path, { body, token, ip })
+/** Sign-in only: answers /api/signin/finish. */
+const signin = (app: App, sub: string, ip?: string) => signIn(poster(app, ip), `id:${sub}`)
 
-async function enroll(app: App, sub: string, ip?: string): Promise<Person> {
-  const authn = new SoftAuthenticator(RP, ORIGIN)
-  const o = await enrollOptions(app, sub, ip)
-  expect(o.status, JSON.stringify(o.body)).toBe(200)
-  const v = await enrollVerify(app, o.body.ticket, o.body.options.challenge, authn, ip)
-  expect(v.status, JSON.stringify(v.body)).toBe(200)
-  return { sub, authn, token: v.body.device_token, deviceId: v.body.device_id }
+async function enroll(app: App, sub: string, ip?: string, authn = new SoftAuthenticator(RP, ORIGIN)): Promise<Person> {
+  const v = await enrollWithPasskey(poster(app, ip), `id:${sub}`, authn)
+  return { sub, authn, token: v.device_token, deviceId: v.device_id }
 }
 
 async function world(cfg: Partial<AppConfig> = {}, extra: Partial<Deps> = {}) {
@@ -85,7 +82,7 @@ type World = Awaited<ReturnType<typeof world>>
 const job = (title = "Restart web", input: Record<string, unknown> = { service: "web" }, extra: Record<string, unknown> = {}) => ({ kind: "action", title, action: { tool: "deploy.run", input }, wait: 0, ...extra })
 
 async function newKey(w: World, p: Person, name: string): Promise<{ id: string; secret: string }> {
-  const r = await w.as(p)("POST", "/api/agent-keys", { name })
+  const r = await w.as(p)("POST", "/api/agent-keys", { name, ...(await confirmWithPasskey(poster(w.app), p.token, "agent_key", p.authn)) })
   expect(r.status, JSON.stringify(r.body)).toBe(201)
   return { id: r.body.id, secret: r.body.secret }
 }
@@ -107,39 +104,56 @@ async function approve(w: World, p: Person, ids: string[]) {
 const count = async (w: World, sql: string, params: unknown[] = []) => Number((await w.db.query<{ n: string | number }>(sql, params)).rows[0]!.n)
 
 describe("tickets serve one flow each", () => {
-  it("a login ticket or an account-deletion ticket cannot enroll a device", async () => {
+  it("a passkey check of one purpose, a passkey creation or a sign-in nonce cannot stand for another", async () => {
     const w = await world({ maxPeople: 5 })
     const bob = await enroll(w.app, "bob")
-    const lo = await call(w.app, "POST", "/api/login/options", { body: {} })
-    expect(lo.status).toBe(200)
-    const viaLogin = await enrollVerify(w.app, lo.body.ticket, lo.body.options.challenge, new SoftAuthenticator(RP, ORIGIN))
-    expect(viaLogin.status).toBe(400)
-    expect(viaLogin.body.error).toBe("invalid_ticket")
-    const del = await w.as(bob)("POST", "/api/me/delete/options", {})
-    const viaDelete = await enrollVerify(w.app, del.body.ticket, del.body.options.challenge, new SoftAuthenticator(RP, ORIGIN))
-    expect(viaDelete.status).toBe(400)
-    expect(await count(w, "SELECT count(*) AS n FROM devices WHERE subject <> 'bob'")).toBe(0)
+    // a sign-in nonce ticket (kind oidc) is not a passkey creation
+    const s = (await call(w.app, "POST", "/api/signin/start", { body: {} })).body
+    const viaNonce = await w.as(bob)("POST", "/api/passkey/register/verify", { ticket: s.ticket, response: new SoftAuthenticator(RP, ORIGIN).create(s.nonce) })
+    expect(viaNonce.status).toBe(400)
+    expect(viaNonce.body.error).toBe("invalid_ticket")
+    // a deletion check does not create an agent key, revoke a device or create a passkey
+    for (const [method, path, extra] of [["POST", "/api/agent-keys", { name: "k1" }], ["POST", `/api/devices/${bob.deviceId}/revoke`, { revoke_passkey: true }]] as const) {
+      const del = await confirmWithPasskey(poster(w.app), bob.token, "delete_account", bob.authn)
+      const r = await w.as(bob)(method, path, { ...extra, ...del })
+      expect(r.status, path).toBe(401)
+      expect(r.body.error, path).toBe("passkey_required")
+    }
+    const del = await w.as(bob)("POST", "/api/passkey/challenge", { purpose: "delete_account" })
+    expect((await w.as(bob)("POST", "/api/passkey/register/verify", { ticket: del.body.ticket, response: new SoftAuthenticator(RP, ORIGIN).create(del.body.options.challenge) })).status).toBe(400)
+    expect(await count(w, "SELECT count(*) AS n FROM agent_credentials")).toBe(0)
+    expect(await count(w, "SELECT count(*) AS n FROM credentials WHERE revoked_at IS NULL")).toBe(1)
   })
 
-  it("an enrollment ticket cannot log in, and a deletion ticket only deletes its own person", async () => {
+  it("a passkey check only serves its own person and device, once", async () => {
     const w = await world()
     const bob = await enroll(w.app, "bob")
     const carol = await enroll(w.app, "carol")
-    const o = await enrollOptions(w.app, "bob")
-    const asLogin = await call(w.app, "POST", "/api/login/verify", { body: { ticket: o.body.ticket, response: bob.authn.get(o.body.options.challenge) } })
-    expect(asLogin.status).toBe(400)
-    const lo = await call(w.app, "POST", "/api/login/options", { body: {} })
-    const asDelete = await w.as(bob)("POST", "/api/me/delete", { ticket: lo.body.ticket, webauthn: bob.authn.get(lo.body.options.challenge) })
-    expect(asDelete.status).toBe(400)
-    const carolTicket = await w.as(carol)("POST", "/api/me/delete/options", {})
-    const cross = await w.as(bob)("POST", "/api/me/delete", { ticket: carolTicket.body.ticket, webauthn: bob.authn.get(carolTicket.body.options.challenge) })
-    expect(cross.status).toBe(400)
-    expect(await count(w, "SELECT count(*) AS n FROM devices WHERE subject = 'bob' AND revoked_at IS NULL")).toBe(1)
+    // carol's check, signed with bob's passkey or with carol's, used from bob's device: refused
+    const carolTicket = await w.as(carol)("POST", "/api/passkey/challenge", { purpose: "delete_account" })
+    for (const authn of [bob.authn, carol.authn]) {
+      const cross = await w.as(bob)("POST", "/api/me/delete", { ticket: carolTicket.body.ticket, webauthn: authn.get(carolTicket.body.options.challenge) })
+      expect(cross.status).toBe(401)
+    }
+    // bob's check signed with carol's passkey: refused (not a passkey of this account)
+    const mine = await w.as(bob)("POST", "/api/passkey/challenge", { purpose: "delete_account" })
+    const foreign = await w.as(bob)("POST", "/api/me/delete", { ticket: mine.body.ticket, webauthn: carol.authn.get(mine.body.options.challenge) })
+    expect(foreign.status).toBe(401)
+    expect(foreign.body.error).toBe("unknown_credential")
+    // another device of bob cannot use the check issued to this one
+    const other = await enroll(w.app, "bob", undefined, bob.authn)
+    const theirs = await confirmWithPasskey(poster(w.app), other.token, "delete_account", bob.authn)
+    expect((await w.as(bob)("POST", "/api/me/delete", theirs)).status).toBe(401)
+    // single use
+    const once = await confirmWithPasskey(poster(w.app), bob.token, "agent_key", bob.authn)
+    expect((await w.as(bob)("POST", "/api/agent-keys", { name: "k1", ...once })).status).toBe(201)
+    expect((await w.as(bob)("POST", "/api/agent-keys", { name: "k2", ...once })).status).toBe(401)
+    expect(await count(w, "SELECT count(*) AS n FROM devices WHERE subject = 'bob' AND revoked_at IS NULL")).toBe(2)
   })
 
   it("reserved subjects (starting with *) never enroll, and anything under one stops working", async () => {
     const w = await world()
-    expect((await enrollOptions(w.app, "*login*")).status).toBe(403)
+    expect((await signin(w.app, "*login*")).status).toBe(403)
     // a row left by an older version
     await w.db.query("INSERT INTO devices (id, token_hash, subject, credential_id) VALUES ('dev_old', encode(sha256('avd_old'::bytea), 'hex'), '*login*', 'c')")
     expect((await call(w.app, "GET", "/api/inbox", { token: "avd_old" })).status).toBe(403)
@@ -149,7 +163,7 @@ describe("tickets serve one flow each", () => {
 })
 
 describe("blocked subjects (AVAL_BLOCKED_SUBJECTS)", () => {
-  it("a blocked person cannot enroll, log in, use a device or an agent key, even with open sign-up", async () => {
+  it("a blocked person cannot sign in, create a passkey, use a device or an agent key, even with open sign-up", async () => {
     const open = await world()
     const bob = await enroll(open.app, "bob")
     const key = await newKey(open, bob, "laptop")
@@ -163,15 +177,13 @@ describe("blocked subjects (AVAL_BLOCKED_SUBJECTS)", () => {
       push: { kick() {}, notifyFailed: async () => 0, sendToDevice: async () => 0, allowedEndpoint: () => true },
       cfg: { publicOrigin: ORIGIN, rpId: RP, internalHosts: [INT], clients: new Map([["agent-one", SECRET]]), defaultOwner: "alice", openSignup: true, blockedSubjects: ["bob"], oidc: { issuer: "https://z", clientId: "c" }, vapidPublicKey: null, version: "test", agentRoutes: "public" },
     })
-    expect((await enrollOptions(app, "bob")).status).toBe(403)
+    expect((await signin(app, "bob")).status).toBe(403)
     expect((await call(app, "GET", "/api/inbox", { token: bob.token })).body.error).toBe("subject_not_allowed")
     expect((await call(app, "POST", "/v2/requests", { token: key.secret, body: job() })).status).toBe(403)
     expect((await call(app, "POST", "/v2/requests", { token: key.secret, body: job(), host: RP })).status).toBe(403)
-    const lo = await call(app, "POST", "/api/login/options", { body: {} })
-    expect((await call(app, "POST", "/api/login/verify", { body: { ticket: lo.body.ticket, response: bob.authn.get(lo.body.options.challenge) } })).status).toBe(403)
-    // a ticket obtained before the block is refused at verify
-    const o = await enrollOptions(open.app, "bob")
-    expect((await enrollVerify(app, o.body.ticket, o.body.options.challenge, new SoftAuthenticator(RP, ORIGIN))).status).toBe(403)
+    // a device signed in before the block cannot create a passkey with it either
+    const before = await signin(open.app, "bob")
+    expect((await createPasskey(poster(app), before.body.device_token, new SoftAuthenticator(RP, ORIGIN))).status).toBe(403)
     // others are unaffected
     expect((await enroll(app, "carol")).token).toMatch(/^avd_/)
   })
@@ -210,20 +222,20 @@ describe("rate limiter and client address", () => {
   it("the per-address sign-up limit and the open routes count an IPv6 /64 as one address", async () => {
     const w = await world({ newPeoplePerIpPerDay: 1 })
     await enroll(w.app, "a1", "2001:db8:1:2::1")
-    expect((await enrollOptions(w.app, "a2", "2001:db8:1:2::2")).status).toBe(429)
-    expect((await enrollOptions(w.app, "a3", "2001:db8:1:3::1")).status).toBe(200)
+    expect((await signin(w.app, "a2", "2001:db8:1:2::2")).status).toBe(429)
+    expect((await signin(w.app, "a3", "2001:db8:1:3::1")).status).toBe(200)
     const lim = await world({ openRateLimit: 2 })
-    for (let i = 0; i < 2; i++) expect((await call(lim.app, "POST", "/api/login/options", { body: {}, ip: `2001:db8:9:9::${i + 1}` })).status).toBe(200)
-    expect((await call(lim.app, "POST", "/api/login/options", { body: {}, ip: "2001:db8:9:9::ff" })).status).toBe(429)
+    for (let i = 0; i < 2; i++) expect((await call(lim.app, "POST", "/api/watch/enroll/start", { body: {}, ip: `2001:db8:9:9::${i + 1}` })).status).toBe(400)
+    expect((await call(lim.app, "POST", "/api/watch/enroll/start", { body: {}, ip: "2001:db8:9:9::ff" })).status).toBe(429)
   })
 
   it("the routes that consume tickets are limited per address too", async () => {
     const w = await world({ openRateLimit: 2 })
     const statuses: number[] = []
-    for (let i = 0; i < 9; i++) statuses.push((await call(w.app, "POST", "/api/enroll/verify", { body: { ticket: `x${i}` }, ip: "198.51.100.1" })).status)
-    expect(statuses.slice(0, 8).every((s) => s === 400)).toBe(true)
+    for (let i = 0; i < 9; i++) statuses.push((await call(w.app, "POST", "/api/signin/finish", { body: { ticket: `x${i}` }, ip: "198.51.100.1" })).status)
+    expect(statuses.slice(0, 8).every((s) => s === 401)).toBe(true)
     expect(statuses[8]).toBe(429)
-    for (const path of ["/api/login/verify", "/api/watch/enroll/poll"]) {
+    for (const path of ["/api/watch/enroll/poll"]) {
       let last = 0
       for (let i = 0; i < 9; i++) last = (await call(w.app, "POST", path, { body: { ticket: `x${i}` }, ip: "198.51.100.2" + path.length })).status
       expect(last, path).toBe(429)
@@ -397,11 +409,11 @@ describe("account deletion leaves nothing of the person behind", () => {
     // carol presents bob's passkey id at enrollment: a conflict event naming the passkey
     const forged = new SoftAuthenticator(RP, ORIGIN)
     Object.defineProperty(forged, "credentialId", { value: bob.authn.credentialId })
-    const o = await enrollOptions(w.app, "carol")
-    expect((await enrollVerify(w.app, o.body.ticket, o.body.options.challenge, forged)).status).toBe(409)
+    const fresh = await signin(w.app, "carol")
+    expect((await createPasskey(poster(w.app), fresh.body.device_token, forged)).status).toBe(409)
     expect(JSON.stringify((await w.db.query("SELECT data FROM events WHERE kind = 'credential_conflict'")).rows)).not.toContain('"carol"')
 
-    const d = await w.as(bob)("POST", "/api/me/delete/options", {})
+    const d = await w.as(bob)("POST", "/api/passkey/challenge", { purpose: "delete_account" })
     expect((await w.as(bob)("POST", "/api/me/delete", { ticket: d.body.ticket, webauthn: bob.authn.get(d.body.options.challenge) })).status).toBe(200)
     const left = (await w.db.query<{ event_type: string; body: string }>("SELECT event_type, body FROM webhook_deliveries")).rows
     const aboutBob = left.filter((x) => x.body.includes('"bob"') || x.body.includes("Bob private"))
@@ -421,7 +433,7 @@ describe("account deletion leaves nothing of the person behind", () => {
     const r = await call(w.app, "POST", "/v2/requests", { token: key.secret, body: job() })
     const poll = call(w.app, "GET", `/v2/requests/${r.body.id}?wait=2`, { token: key.secret })
     await new Promise((res) => setTimeout(res, 100))
-    const d = await w.as(bob)("POST", "/api/me/delete/options", {})
+    const d = await w.as(bob)("POST", "/api/passkey/challenge", { purpose: "delete_account" })
     await w.as(bob)("POST", "/api/me/delete", { ticket: d.body.ticket, webauthn: bob.authn.get(d.body.options.challenge) })
     const out = await poll
     expect(out.status).toBe(404)
@@ -672,16 +684,13 @@ describe("long-poll holds", () => {
 })
 
 describe("devices per person", () => {
-  it("passkey logins keep at most MAX_DEVICES_PER_PERSON live devices; the least recently used go", async () => {
+  it("sign-ins keep at most MAX_DEVICES_PER_PERSON live devices; the least recently used go", async () => {
     const { MAX_DEVICES_PER_PERSON } = await import("../src/server/app.js")
     const w = await world()
     const bob = await enroll(w.app, "bob")
     expect((await w.as(bob)("GET", "/api/devices")).status).toBe(200) // bob's first device was just used
     await w.db.query("UPDATE devices SET last_seen_at = now() + interval '1 hour' WHERE id = $1", [bob.deviceId])
-    for (let i = 0; i < MAX_DEVICES_PER_PERSON + 5; i++) {
-      const lo = await call(w.app, "POST", "/api/login/options", { body: {} })
-      expect((await call(w.app, "POST", "/api/login/verify", { body: { ticket: lo.body.ticket, response: bob.authn.get(lo.body.options.challenge) } })).status).toBe(200)
-    }
+    for (let i = 0; i < MAX_DEVICES_PER_PERSON + 5; i++) expect((await signin(w.app, "bob")).status).toBe(200)
     expect(await count(w, "SELECT count(*) AS n FROM devices WHERE subject = 'bob' AND revoked_at IS NULL")).toBe(MAX_DEVICES_PER_PERSON)
     expect((await w.as(bob)("GET", "/api/devices")).status).toBe(200) // the recently used one stays
   })

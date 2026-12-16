@@ -135,9 +135,16 @@ CREATE TABLE IF NOT EXISTS enroll_tickets (
   challenge text NOT NULL,
   expires_at timestamptz NOT NULL
 );
--- Each ticket serves one flow only: enroll (after the identity provider), login (passkey) or delete
--- (account deletion). A verify route consumes only tickets of its own kind.
+-- Each ticket serves one flow only: oidc (the sign-in nonce), setup (a signed-in device may create a
+-- passkey while it lives), register (one passkey creation) or stepup:<purpose> (a passkey check for
+-- one sensitive action). A route consumes only tickets of its own kind.
 ALTER TABLE enroll_tickets ADD COLUMN IF NOT EXISTS kind text NOT NULL DEFAULT 'enroll';
+-- the device a setup or register ticket belongs to, and the account name for the passkey
+ALTER TABLE enroll_tickets ADD COLUMN IF NOT EXISTS device_id text;
+ALTER TABLE enroll_tickets ADD COLUMN IF NOT EXISTS label text;
+-- Signing in is the identity provider alone: a device starts without a passkey (credential_id NULL)
+-- and gets the passkey it signs with on its first approval.
+ALTER TABLE devices ALTER COLUMN credential_id DROP NOT NULL;
 CREATE TABLE IF NOT EXISTS batches (
   id text PRIMARY KEY,
   device_id text NOT NULL,

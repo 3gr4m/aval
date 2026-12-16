@@ -7,6 +7,7 @@ import { buildGranted, contentFieldKey } from "../core/aval"
 import { chatBubbles, hintAttachments, inputText, otherInput } from "../core/display"
 import type { Json } from "../core/jcs"
 import type { ActionDetail, ChatDisplay, EmailDisplay, ExecutionResult, StandingTerms, AuthorizationDetail, DecisionView, Draft, QuestionDetail } from "../core/types"
+import { NeedPasskey, requestPasskeySetup } from "./passkey"
 import { prepareBatch, signPrepared, flushOutbox, queueDenials, type Prepared } from "./sign"
 
 export const onlyQuestions = (v: DecisionView) => v.authorization_details.every((x) => x.type === "aval_question")
@@ -59,6 +60,7 @@ export function relTime(iso: string, future = false): string {
 function usePrepared(view: DecisionView, draft: Draft | null): { p: Prepared | null; error: string | null } {
   const [state, setState] = useState<{ p: Prepared | null; error: string | null }>({ p: null, error: null })
   const key = JSON.stringify(draft)
+  const epoch = usePasskeyEpoch()
   useEffect(() => {
     let alive = true
     setState({ p: null, error: null })
@@ -69,8 +71,19 @@ function usePrepared(view: DecisionView, draft: Draft | null): { p: Prepared | n
     return () => {
       alive = false
     }
-  }, [view.id, view.request_hash, key])
+  }, [view.id, view.request_hash, key, epoch])
   return state
+}
+
+/** Changes when this device gets a passkey (or the account's list changes): what was prepared to sign is prepared again. */
+export function usePasskeyEpoch(): number {
+  const [n, setN] = useState(0)
+  useEffect(() => {
+    const on = () => setN((x) => x + 1)
+    addEventListener("aval-passkey-changed", on)
+    return () => removeEventListener("aval-passkey-changed", on)
+  }, [])
+  return n
 }
 
 export type SignedFn = (msg: string) => void
@@ -93,7 +106,8 @@ export function SignButton(props: { view: DecisionView; draft: Draft; label: str
           const r = await flushOutbox()
           props.onSigned(r.sent ? (r.late.length ? `Arrived late: ${r.late.join(", ")}` : `${props.view.id}: signed and sent.`) : r.errors.length ? `Error sending: ${r.errors[0]}` : `${props.view.id}: signed; will be sent when online.`)
         } catch (e) {
-          props.onSigned((e as Error).name === "NotAllowedError" ? "Face ID cancelled." : String((e as Error).message ?? e))
+          if (e instanceof NeedPasskey) requestPasskeySetup(e.reason)
+          else props.onSigned((e as Error).name === "NotAllowedError" ? "Face ID cancelled." : String((e as Error).message ?? e))
         } finally {
           setBusy(false)
         }

@@ -69,12 +69,12 @@ export interface AppConfig {
   callbackAllowPrivate?: boolean
   /**
    * AVAL_ALLOWED_SUBJECTS: when set, devices and passkeys of a subject no longer listed stop working
-   * (device auth and passkey login refuse them). Empty or absent: no check beyond enrollment.
+   * (sign-in and device auth refuse them). Empty or absent: no check beyond the sign-in.
    */
   allowedSubjects?: string[]
   /**
    * AVAL_BLOCKED_SUBJECTS: people the operator stopped, with or without open sign-up. Refused at
-   * enrollment, passkey login, on every device call and on every agent call with their credentials.
+   * sign-in, on every device call and on every agent call with their credentials.
    */
   blockedSubjects?: string[]
   /** Header with the client address set by the edge (AVAL_CLIENT_IP_HEADER); absent = socket address. */
@@ -133,7 +133,7 @@ export interface Deps {
   reservedClientNames?: string[]
 }
 
-type Vars = { client: string; requester: Requester; device: { id: string; subject: string; credential_id: string; kind: string; public_key: Buffer | null } }
+type Vars = { client: string; requester: Requester; device: { id: string; subject: string; credential_id: string | null; kind: string; public_key: Buffer | null; created_at: Date } }
 
 /** Pending watch enrollments live this long (pairing code shown on the watch). */
 const WATCH_ENROLL_TTL_MIN = 10
@@ -144,6 +144,16 @@ const WATCH_ENROLL_TTL_MIN = 10
  */
 const WATCH_ENROLL_MAX = 5000
 const WATCH_ENROLL_PER_SOURCE = 3
+
+/**
+ * After signing in with the identity provider, a device may create its passkey for this long. Later
+ * it signs in again first: a device token alone never adds a passkey to the account.
+ */
+export const PASSKEY_SETUP_WINDOW_MIN = 60
+
+/** Sensitive actions that take a fresh passkey check (POST /api/passkey/challenge, then the action). */
+const STEP_UP_PURPOSES = ["agent_key", "revoke_device", "delete_account"] as const
+type StepUpPurpose = (typeof STEP_UP_PURPOSES)[number]
 
 /** Routes a watch device token may call (the rest of /api/* is for web devices). */
 const WATCH_ROUTES = [/^\/api\/inbox$/, /^\/api\/batches$/, /^\/api\/decisions\/[^/]+(\/nudge|\/deny)?$/, /^\/api\/device\/forget$/]
@@ -267,12 +277,12 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
   // those that consume them a wider one (a pairing watch polls until approved).
   const openLimiter = new RateLimiter(cfg.openRateLimit ?? DEFAULT_OPEN_RATE_LIMIT)
   const verifyLimiter = new RateLimiter(4 * (cfg.openRateLimit ?? DEFAULT_OPEN_RATE_LIMIT))
-  // The OIDC nonce ticket precedes /api/enroll/options in every sign-in: its own budget, so a sign-in
+  // The OIDC nonce ticket precedes /api/signin/finish in every sign-in: its own budget, so a sign-in
   // does not count twice against the open limit.
   const signinLimiter = new RateLimiter(cfg.openRateLimit ?? DEFAULT_OPEN_RATE_LIMIT)
   for (const [path, limiter] of [
-    ["/api/signin/start", signinLimiter], ["/api/login/options", openLimiter], ["/api/enroll/options", openLimiter], ["/api/watch/enroll/start", openLimiter],
-    ["/api/login/verify", verifyLimiter], ["/api/enroll/verify", verifyLimiter], ["/api/watch/enroll/poll", verifyLimiter],
+    ["/api/signin/start", signinLimiter], ["/api/watch/enroll/start", openLimiter],
+    ["/api/signin/finish", verifyLimiter], ["/api/watch/enroll/poll", verifyLimiter],
   ] as const) {
     app.use(path, async (c, next) => {
       const wait = limiter.hit(clientAddress(c, cfg.clientIpHeader))
@@ -566,7 +576,10 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
     return c.json({ ticket, nonce })
   })
 
-  app.post("/api/enroll/options", async (c) => {
+  // Finishing a sign-in: the identity provider's id_token (with this server's nonce) is all it takes.
+  // The device gets its token at once, without a passkey; the passkey comes on its first approval
+  // (/api/passkey/register/*), within PASSKEY_SETUP_WINDOW_MIN of this sign-in.
+  app.post("/api/signin/finish", async (c) => {
     const body = await readBody(c)
     let who
     try {
@@ -579,174 +592,45 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
       if (!nonce) throw new IdentityError("sign-in expired or was already used; sign in again")
       who = await identity.verify(String(body.id_token ?? ""), nonce, typeof body.access_token === "string" ? body.access_token : undefined)
     } catch (err) {
-      // Before any ticket: no person and no device exist for this sign-in.
+      // Before any device: no person and no device exist for this sign-in.
       if (err instanceof EmailNotVerifiedError) return c.json({ error: "email_not_verified", error_description: err.message }, 403)
       if (err instanceof IdentityError) return c.json({ error: "unauthorized", error_description: err.message }, 401)
       throw err
     }
     if (!subjectAllowed(who.subject)) return c.json({ error: "subject_not_allowed", error_description: "this account cannot approve on this instance" }, 403)
-    // Early answer (before the person creates a passkey); /api/enroll/verify checks again, serialized.
-    if (limitsPeople && (await isNewPerson(db.query, who.subject))) {
-      const refused = await signupRefusal(db.query, clientAddress(c, cfg.clientIpHeader))
-      if (refused) return refuseSignup(c, refused)
-    }
-    const options = await generateRegistrationOptions({
-      rpName: "Aval",
-      rpID: cfg.rpId,
-      userName: who.name ?? who.subject,
-      userDisplayName: who.name ?? "Approver",
-      userID: new TextEncoder().encode(who.subject),
-      attestationType: "none",
-      authenticatorSelection: { residentKey: "preferred", userVerification: "required" },
-      supportedAlgorithmIDs: [-7, -257],
-      // No excludeCredentials on purpose: if the passkey on the device was replaced (a new key under the
-      // same id), enrolling again has to be able to recreate it; the INSERT below updates the public key
-      // when the id already exists.
-    })
-    const ticket = randomToken(18)
-    await purgeExpired(db.query)
-    await db.query("INSERT INTO enroll_tickets (id, kind, subject, challenge, expires_at) VALUES ($1, 'enroll', $2, $3, now() + interval '5 minutes')", [ticket, who.subject, options.challenge])
-    // A person who already has a signing passkey (synced, or kept after signing out) reuses it: one
-    // biometric check instead of a new passkey. The login ticket is bound to this subject, so
-    // /api/login/verify takes only one of THIS account's passkeys with it. Revoked ones are left out.
-    const known = (await db.query<{ id: string; transports: AuthenticatorTransport[] | null }>(
-      "SELECT id, transports FROM credentials WHERE subject = $1 AND revoked_at IS NULL ORDER BY created_at DESC LIMIT 20",
-      [who.subject],
-    )).rows
-    let existing: { ticket: string; options: unknown } | null = null
-    if (known.length) {
-      const login = await generateAuthenticationOptions({
-        rpID: cfg.rpId,
-        userVerification: "required",
-        allowCredentials: known.map((k) => ({ id: k.id, transports: k.transports ?? undefined })),
-      })
-      const loginTicket = randomToken(18)
-      await db.query("INSERT INTO enroll_tickets (id, kind, subject, challenge, expires_at) VALUES ($1, 'login', $2, $3, now() + interval '5 minutes')", [loginTicket, who.subject, login.challenge])
-      existing = { ticket: loginTicket, options: login }
-    }
-    return c.json({ ticket, options, existing })
-  })
-
-  app.post("/api/enroll/verify", async (c) => {
-    const body = await readBody(c)
-    const t = await db.query<{ subject: string; challenge: string }>(
-      "DELETE FROM enroll_tickets WHERE id = $1 AND kind = 'enroll' AND expires_at > now() RETURNING subject, challenge",
-      [String(body.ticket ?? "")],
-    )
-    if (!t.rows[0]) return c.json({ error: "invalid_ticket", error_description: "enrollment expired; sign in again" }, 400)
-    if (!subjectAllowed(t.rows[0].subject)) return c.json({ error: "subject_not_allowed", error_description: "this account cannot approve on this instance" }, 403)
-    let v
-    try {
-      v = await verifyRegistrationResponse({
-        response: body.response as RegistrationResponseJSON,
-        expectedChallenge: t.rows[0].challenge,
-        expectedOrigin: webauthnOrigin,
-        expectedRPID: cfg.rpId,
-        requireUserVerification: true,
-      })
-    } catch (err) {
-      return c.json({ error: "invalid_credential", error_description: (err as Error).message }, 400)
-    }
-    if (!v.verified) return c.json({ error: "invalid_credential" }, 400)
-    const cred = v.registrationInfo.credential
-    // The AAGUID identifies the passkey provider (iCloud Keychain, password manager…): it helps to
-    // diagnose a provider that signs with a key different from the registered one.
-    const aaguid = v.registrationInfo.aaguid
-    console.log(`passkey enrollment: cred=${cred.id.slice(0, 10)} aaguid=${aaguid} fmt=${v.registrationInfo.fmt} backup=${v.registrationInfo.credentialBackedUp}`)
     const name = String(body.device_name ?? "").slice(0, 80) || "device"
     const token = `avd_${randomToken(32)}`
     const deviceId = `dev_${randomToken(9)}`
-    const subject = t.rows[0].subject
+    const subject = who.subject
+    const label = (who.name ?? who.subject).slice(0, 200)
     const source = clientAddress(c, cfg.clientIpHeader)
-    const enrolled = await db.tx(async (q) => {
+    await purgeExpired(db.query)
+    const refused = await db.tx(async (q) => {
       const isNew = await isNewPerson(q, subject)
       if (isNew && limitsPeople) {
         // One sign-up at a time across replicas: the counts below and the insert stay consistent.
         await q("SELECT pg_advisory_xact_lock(7413004)")
-        const refused = await signupRefusal(q, source)
-        if (refused) return refused
+        const r = await signupRefusal(q, source)
+        if (r) return r
       }
-      // Re-enrolling the same passkey refreshes its key; a credential id of ANOTHER subject is never
-      // touched (it would hand that subject's identity to whoever enrolled).
-      // A revoked passkey comes back only with a new key (the old private key, wherever it is, stays out).
-      const up = await q<{ revoked: boolean }>(
-        `INSERT INTO credentials (id, subject, public_key, counter, transports, device_name, aaguid) VALUES ($1,$2,$3,$4,$5,$6,$7)
-         ON CONFLICT (id) DO UPDATE SET public_key = EXCLUDED.public_key, counter = EXCLUDED.counter, aaguid = EXCLUDED.aaguid,
-           revoked_at = CASE WHEN credentials.public_key = EXCLUDED.public_key THEN credentials.revoked_at ELSE NULL END
-          WHERE credentials.subject = EXCLUDED.subject
-         RETURNING revoked_at IS NOT NULL AS revoked`,
-        [cred.id, subject, Buffer.from(cred.publicKey), cred.counter, JSON.stringify(cred.transports ?? []), name, aaguid],
+      await q("INSERT INTO devices (id, token_hash, subject, credential_id, name) VALUES ($1,$2,$3,NULL,$4)", [deviceId, sha256hex(token), subject, name])
+      // While this lives, this device may create the passkey it approves with (not after: a device
+      // token alone, e.g. copied off the device later, never adds a passkey to the account).
+      await q(
+        `INSERT INTO enroll_tickets (id, kind, subject, challenge, expires_at, device_id, label) VALUES ($1, 'setup', $2, '', now() + interval '${PASSKEY_SETUP_WINDOW_MIN} minutes', $3, $4)`,
+        [randomToken(18), subject, deviceId, label],
       )
-      if (!up.rows[0]) return false
-      if (up.rows[0].revoked) return "revoked" as const
-      await q("INSERT INTO devices (id, token_hash, subject, credential_id, name) VALUES ($1,$2,$3,$4,$5)", [deviceId, sha256hex(token), subject, cred.id, name])
-      await logEvent(q, null, "device_enrolled", { device_id: deviceId, credential_id: cred.id, name })
+      await logEvent(q, null, "device_signed_in", { device_id: deviceId, name })
       await retireExtraDevices(q, subject)
       if (isNew && countsSignups) {
         await q("DELETE FROM signups WHERE at < now() - interval '2 days'")
         await q("INSERT INTO signups (source_sha256) VALUES ($1)", [sha256hex(`signup:${source}`)])
       }
       if (isNew) await emitter.person(q, "person.created", subject)
-      return true
+      return null
     })
-    if (enrolled === "revoked") return c.json({ error: "passkey_revoked", error_description: "this passkey was revoked; delete it from your password manager and create a new one" }, 409)
-    if (enrolled && typeof enrolled === "object") return refuseSignup(c, enrolled)
-    if (enrolled === false) {
-      await logEvent(db.query, null, "credential_conflict", { credential_id: cred.id, subject_sha256: sha256hex(subject) })
-      return c.json({ error: "credential_conflict", error_description: "this passkey already belongs to another account" }, 409)
-    }
-    return c.json({ device_token: token, device_id: deviceId, credential_id: cred.id })
-  })
-
-  // Sign in with an already enrolled passkey (e.g. a link opened in the browser, outside the installed
-  // PWA): the passkey is the same (synced), so one biometric check enrolls this context without OIDC.
-  app.post("/api/login/options", async (c) => {
-    const options = await generateAuthenticationOptions({ rpID: cfg.rpId, userVerification: "required", allowCredentials: [] })
-    const ticket = randomToken(18)
-    await purgeExpired(db.query)
-    await db.query("INSERT INTO enroll_tickets (id, kind, subject, challenge, expires_at) VALUES ($1, 'login', '', $2, now() + interval '5 minutes')", [ticket, options.challenge])
-    return c.json({ ticket, options })
-  })
-
-  app.post("/api/login/verify", async (c) => {
-    const body = await readBody(c)
-    const t = await db.query<{ challenge: string; subject: string }>("DELETE FROM enroll_tickets WHERE id = $1 AND kind = 'login' AND expires_at > now() RETURNING challenge, subject", [String(body.ticket ?? "")])
-    if (!t.rows[0]) return c.json({ error: "invalid_ticket", error_description: "login expired; try again" }, 400)
-    const response = body.response as AuthenticationResponseJSON
-    const cred = (await db.query<{ id: string; subject: string; public_key: Buffer; counter: string; transports: string[] | null }>("SELECT * FROM credentials WHERE id = $1 AND revoked_at IS NULL", [response?.id])).rows[0]
-    if (!cred) return c.json({ error: "unknown_credential", error_description: "passkey not enrolled in Aval (or revoked); enroll the device" }, 401)
-    // A ticket from a sign-in (/api/enroll/options) takes only a passkey of the account that signed in.
-    if (t.rows[0].subject && t.rows[0].subject !== cred.subject) return c.json({ error: "unknown_credential", error_description: "this passkey belongs to another account" }, 401)
-    if (!subjectAllowed(cred.subject)) return c.json({ error: "subject_not_allowed", error_description: "this account can no longer approve on this instance" }, 403)
-    let v
-    try {
-      v = await verifyAuthenticationResponse({
-        response,
-        expectedChallenge: t.rows[0].challenge,
-        expectedOrigin: webauthnOrigin,
-        expectedRPID: cfg.rpId,
-        credential: { id: cred.id, publicKey: new Uint8Array(cred.public_key), counter: Number(cred.counter), transports: cred.transports ?? undefined },
-        requireUserVerification: true,
-      })
-    } catch (err) {
-      return c.json({ error: "bad_signature", error_description: (err as Error).message }, 401)
-    }
-    if (!v.verified) return c.json({ error: "bad_signature" }, 401)
-    const token = `avd_${randomToken(32)}`
-    const deviceId = `dev_${randomToken(9)}`
-    const name = String(body.device_name ?? "").slice(0, 80) || "browser"
-    const created = await db.tx(async (q) => {
-      // The row lock serializes this with a revocation or an account deletion: no device for a passkey
-      // that is gone by now.
-      const live = await q("UPDATE credentials SET counter = $2, last_used_at = now() WHERE id = $1 AND subject = $3 AND revoked_at IS NULL RETURNING id", [cred.id, v.authenticationInfo.newCounter, cred.subject])
-      if (!live.rows[0]) return false
-      await q("INSERT INTO devices (id, token_hash, subject, credential_id, name) VALUES ($1,$2,$3,$4,$5)", [deviceId, sha256hex(token), cred.subject, cred.id, name])
-      await logEvent(q, null, "device_login", { device_id: deviceId, credential_id: cred.id, name })
-      await retireExtraDevices(q, cred.subject)
-      return true
-    })
-    if (!created) return c.json({ error: "unknown_credential", error_description: "passkey not enrolled in Aval (or revoked); enroll the device" }, 401)
-    return c.json({ device_token: token, device_id: deviceId, credential_id: cred.id })
+    if (refused) return refuseSignup(c, refused)
+    return c.json({ device_token: token, device_id: deviceId })
   })
 
   app.post("/api/watch/enroll/start", async (c) => {
@@ -801,13 +685,13 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
   })
 
   app.use("/api/*", async (c, next) => {
-    const open = ["/api/config", "/api/signin/start", "/api/enroll/options", "/api/enroll/verify", "/api/login/options", "/api/login/verify", "/api/watch/enroll/start", "/api/watch/enroll/poll"]
+    const open = ["/api/config", "/api/signin/start", "/api/signin/finish", "/api/watch/enroll/start", "/api/watch/enroll/poll"]
     if (open.includes(relPath(c))) return next()
     const auth = c.req.header("authorization") ?? ""
     const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : ""
     const r = token
       ? await db.query<Vars["device"]>(
-          "UPDATE devices SET last_seen_at = now() WHERE token_hash = $1 AND revoked_at IS NULL RETURNING id, subject, credential_id, kind, public_key",
+          "UPDATE devices SET last_seen_at = now() WHERE token_hash = $1 AND revoked_at IS NULL RETURNING id, subject, credential_id, kind, public_key, created_at",
           [sha256hex(token)],
         )
       : { rows: [] }
@@ -818,6 +702,167 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
     c.set("device", r.rows[0])
     await next()
   })
+
+  // ───────────────────── passkeys (approvals and sensitive actions) ─────────────────────
+  // Signing in does not touch a passkey. A passkey is what approves (batches, watch pairing) and what
+  // confirms the actions that change the account's security (agent keys, revoking another device,
+  // deleting the account). A device creates one on its first approval when the account has none it
+  // can use, only within PASSKEY_SETUP_WINDOW_MIN of its sign-in.
+
+  type CredRow = { id: string; public_key: Buffer; counter: string; transports: string[] | null }
+  const liveCredential = async (id: string | undefined, subject: string) =>
+    id ? (await db.query<CredRow>("SELECT id, public_key, counter, transports FROM credentials WHERE id = $1 AND subject = $2 AND revoked_at IS NULL", [id, subject])).rows[0] : undefined
+
+  /**
+   * After a passkey of the person signed on this device: it is the passkey this device approves with,
+   * and the device's window to create one closes (a device token alone, later, never adds a passkey).
+   */
+  const bindPasskey = async (q: Db["query"], deviceId: string, credentialId: string) => {
+    await q("UPDATE devices SET credential_id = $2 WHERE id = $1 AND kind <> 'watch' AND credential_id IS DISTINCT FROM $2", [deviceId, credentialId])
+    await q("DELETE FROM enroll_tickets WHERE kind = 'setup' AND device_id = $1", [deviceId])
+  }
+
+  app.post("/api/passkey/register/options", async (c) => {
+    const dev = c.get("device")
+    const setup = (await db.query<{ label: string | null }>(
+      "SELECT label FROM enroll_tickets WHERE kind = 'setup' AND device_id = $1 AND subject = $2 AND expires_at > now() LIMIT 1",
+      [dev.id, dev.subject],
+    )).rows[0]
+    if (!setup) return c.json({ error: "signin_required", error_description: "to create a passkey on this device, sign in again first" }, 403)
+    const options = await generateRegistrationOptions({
+      rpName: "Aval",
+      rpID: cfg.rpId,
+      userName: setup.label ?? dev.subject,
+      userDisplayName: setup.label ?? "Approver",
+      userID: new TextEncoder().encode(dev.subject),
+      attestationType: "none",
+      // A passkey of this device (iCloud Keychain, Google Password Manager, Windows Hello…), never a
+      // phone nearby through a QR code: approvals happen where the person is.
+      authenticatorSelection: { authenticatorAttachment: "platform", residentKey: "preferred", userVerification: "required" },
+      supportedAlgorithmIDs: [-7, -257],
+      // No excludeCredentials on purpose: if the passkey on the device was replaced (a new key under the
+      // same id), it has to be possible to create it again; the upsert below updates the public key.
+    })
+    const ticket = randomToken(18)
+    await purgeExpired(db.query)
+    await db.query("INSERT INTO enroll_tickets (id, kind, subject, challenge, expires_at, device_id) VALUES ($1, 'register', $2, $3, now() + interval '5 minutes', $4)", [ticket, dev.subject, options.challenge, dev.id])
+    return c.json({ ticket, options })
+  })
+
+  app.post("/api/passkey/register/verify", async (c) => {
+    const body = await readBody(c)
+    const dev = c.get("device")
+    const t = await db.query<{ challenge: string }>(
+      "DELETE FROM enroll_tickets WHERE id = $1 AND kind = 'register' AND device_id = $2 AND subject = $3 AND expires_at > now() RETURNING challenge",
+      [String(body.ticket ?? ""), dev.id, dev.subject],
+    )
+    if (!t.rows[0]) return c.json({ error: "invalid_ticket", error_description: "passkey creation expired; try again" }, 400)
+    let v
+    try {
+      v = await verifyRegistrationResponse({
+        response: body.response as RegistrationResponseJSON,
+        expectedChallenge: t.rows[0].challenge,
+        expectedOrigin: webauthnOrigin,
+        expectedRPID: cfg.rpId,
+        requireUserVerification: true,
+      })
+    } catch (err) {
+      return c.json({ error: "invalid_credential", error_description: (err as Error).message }, 400)
+    }
+    if (!v.verified) return c.json({ error: "invalid_credential" }, 400)
+    const cred = v.registrationInfo.credential
+    // The AAGUID identifies the passkey provider (iCloud Keychain, password manager…): it helps to
+    // diagnose a provider that signs with a key different from the registered one.
+    const aaguid = v.registrationInfo.aaguid
+    console.log(`passkey created: cred=${cred.id.slice(0, 10)} aaguid=${aaguid} fmt=${v.registrationInfo.fmt} backup=${v.registrationInfo.credentialBackedUp}`)
+    const out = await db.tx(async (q) => {
+      // The device must still be live (revoked meanwhile: no passkey through it).
+      const live = await q("SELECT 1 FROM devices WHERE id = $1 AND revoked_at IS NULL FOR UPDATE", [dev.id])
+      if (!live.rows[0]) return "gone" as const
+      // Creating the same passkey again refreshes its key; a credential id of ANOTHER subject is never
+      // touched (it would hand that subject's identity to whoever created it). A revoked passkey comes
+      // back only with a new key (the old private key, wherever it is, stays out).
+      const up = await q<{ revoked: boolean }>(
+        `INSERT INTO credentials (id, subject, public_key, counter, transports, device_name, aaguid) VALUES ($1,$2,$3,$4,$5,$6,$7)
+         ON CONFLICT (id) DO UPDATE SET public_key = EXCLUDED.public_key, counter = EXCLUDED.counter, aaguid = EXCLUDED.aaguid,
+           revoked_at = CASE WHEN credentials.public_key = EXCLUDED.public_key THEN credentials.revoked_at ELSE NULL END
+          WHERE credentials.subject = EXCLUDED.subject
+         RETURNING revoked_at IS NOT NULL AS revoked`,
+        [cred.id, dev.subject, Buffer.from(cred.publicKey), cred.counter, JSON.stringify(cred.transports ?? []), String(body.device_name ?? "").slice(0, 80) || "device", aaguid],
+      )
+      if (!up.rows[0]) return "conflict" as const
+      if (up.rows[0].revoked) return "revoked" as const
+      await bindPasskey(q, dev.id, cred.id)
+      await logEvent(q, null, "passkey_created", { device_id: dev.id, credential_id: cred.id })
+      return "ok" as const
+    })
+    if (out === "gone") return c.json({ error: "unauthorized", error_description: "device not enrolled or revoked" }, 401)
+    if (out === "revoked") return c.json({ error: "passkey_revoked", error_description: "this passkey was revoked; delete it from your password manager and create a new one" }, 409)
+    if (out === "conflict") {
+      await logEvent(db.query, null, "credential_conflict", { credential_id: cred.id, subject_sha256: sha256hex(dev.subject) })
+      return c.json({ error: "credential_conflict", error_description: "this passkey already belongs to another account" }, 409)
+    }
+    return c.json({ credential_id: cred.id, transports: cred.transports ?? [] })
+  })
+
+  /**
+   * A fresh passkey check for one sensitive action (`purpose`): a single-use challenge, bound to the
+   * person and the purpose, valid for 5 minutes. 409 `no_passkey` when the account has none yet.
+   */
+  app.post("/api/passkey/challenge", async (c) => {
+    const body = await readBody(c)
+    const dev = c.get("device")
+    const purpose = String(body.purpose ?? "") as StepUpPurpose
+    if (!STEP_UP_PURPOSES.includes(purpose)) return c.json({ error: "invalid_request", error_description: `purpose: ${STEP_UP_PURPOSES.join(" | ")}` }, 400)
+    const creds = (await db.query<{ id: string; transports: AuthenticatorTransport[] | null }>(
+      "SELECT id, transports FROM credentials WHERE subject = $1 AND revoked_at IS NULL ORDER BY created_at DESC LIMIT 20",
+      [dev.subject],
+    )).rows
+    if (!creds.length) return c.json({ error: "no_passkey", error_description: "create a passkey on this device first" }, 409)
+    const options = await generateAuthenticationOptions({
+      rpID: cfg.rpId,
+      userVerification: "required",
+      allowCredentials: creds.map((k) => ({ id: k.id, transports: k.transports ?? undefined })),
+    })
+    const ticket = randomToken(18)
+    await purgeExpired(db.query)
+    await db.query("INSERT INTO enroll_tickets (id, kind, subject, challenge, expires_at, device_id) VALUES ($1, $2, $3, $4, now() + interval '5 minutes', $5)", [ticket, `stepup:${purpose}`, dev.subject, options.challenge, dev.id])
+    return c.json({ ticket, options })
+  })
+
+  /**
+   * Checks the passkey confirmation of a sensitive action (body `ticket` + `webauthn`, from
+   * /api/passkey/challenge with this purpose). Null when it passes; otherwise the error response.
+   */
+  async function stepUp(c: Context, purpose: StepUpPurpose, body: Record<string, unknown>): Promise<Response | null> {
+    const dev = c.get("device") as Vars["device"]
+    const t = await db.query<{ challenge: string }>(
+      "DELETE FROM enroll_tickets WHERE id = $1 AND kind = $2 AND subject = $3 AND device_id = $4 AND expires_at > now() RETURNING challenge",
+      [String(body.ticket ?? ""), `stepup:${purpose}`, dev.subject, dev.id],
+    )
+    if (!t.rows[0]) return c.json({ error: "passkey_required", error_description: "confirm with your passkey (the confirmation expired or is missing)" }, 401)
+    const assertion = body.webauthn as AuthenticationResponseJSON | undefined
+    const cred = await liveCredential(assertion?.id, dev.subject)
+    if (!cred) return c.json({ error: "unknown_credential", error_description: "confirm with a passkey of this account" }, 401)
+    let v
+    try {
+      v = await verifyAuthenticationResponse({
+        response: assertion!,
+        expectedChallenge: t.rows[0].challenge,
+        expectedOrigin: webauthnOrigin,
+        expectedRPID: cfg.rpId,
+        credential: { id: cred.id, publicKey: new Uint8Array(cred.public_key), counter: Number(cred.counter), transports: cred.transports ?? undefined },
+        requireUserVerification: true,
+      })
+    } catch (err) {
+      return c.json({ error: "bad_signature", error_description: (err as Error).message }, 401)
+    }
+    if (!v.verified) return c.json({ error: "bad_signature" }, 401)
+    const live = await db.query("UPDATE credentials SET counter = $2, last_used_at = now() WHERE id = $1 AND subject = $3 AND revoked_at IS NULL RETURNING id", [cred.id, v.authenticationInfo.newCounter, dev.subject])
+    if (!live.rows[0]) return c.json({ error: "unknown_credential", error_description: "confirm with a passkey of this account" }, 401)
+    await bindPasskey(db.query, dev.id, cred.id)
+    return null
+  }
 
   async function enrollmentByCode(code: string) {
     if (!/^\d{6}$/.test(code)) return null
@@ -848,7 +893,7 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
     return c.json({ name: e.name, public_key_sha256: pk, fingerprint: keyFingerprint(pk), expires_at: e.expires_at.toISOString() })
   })
 
-  // The passkey of THIS device signs sha256(JCS({purpose, code, public_key_sha256})): the owner vouches
+  // A live passkey of the person signs sha256(JCS({purpose, code, public_key_sha256})): the owner vouches
   // for exactly this watch key. The assertion is kept with the watch (enrollment proof for receipts).
   app.post("/api/watch/enroll/approve", async (c) => {
     const body = await readBody(c)
@@ -857,8 +902,8 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
     const assertion = body.webauthn as AuthenticationResponseJSON | undefined
     const e = await enrollmentByCode(code)
     if (!e) return noEnrollment(c)
-    if (!assertion?.response?.signature || assertion.id !== dev.credential_id) return c.json({ error: "unknown_credential", error_description: "sign with the passkey of this device" }, 401)
-    const cred = (await db.query<{ id: string; public_key: Buffer; counter: string; transports: string[] | null }>("SELECT * FROM credentials WHERE id = $1 AND subject = $2 AND revoked_at IS NULL", [assertion.id, dev.subject])).rows[0]
+    if (!assertion?.response?.signature) return c.json({ error: "unknown_credential", error_description: "sign with your passkey" }, 401)
+    const cred = await liveCredential(assertion.id, dev.subject)
     if (!cred) return c.json({ error: "unknown_credential", error_description: "passkey not enrolled" }, 401)
     const pk = publicKeySha256(e.public_key)
     let v
@@ -895,6 +940,7 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
         if (!claimed.rows[0]) return false
         const live = await q("UPDATE credentials SET counter = $2, last_used_at = now() WHERE id = $1 AND subject = $3 AND revoked_at IS NULL RETURNING id", [cred.id, v.authenticationInfo.newCounter, dev.subject])
         if (!live.rows[0]) throw new CredentialGone()
+        await bindPasskey(q, dev.id, cred.id)
         // Placeholder token hash (nobody knows the token): the real one is issued on the watch's signed poll.
         await q(
           "INSERT INTO devices (id, token_hash, subject, credential_id, name, kind, public_key, enrolled_by, enrollment_proof) VALUES ($1,$2,$3,$4,$5,'watch',$6,$7,$8)",
@@ -914,8 +960,8 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
   // The approver's devices (passkey and watch): list and revoke any of them, including this one.
   app.get("/api/devices", async (c) => {
     const me = c.get("device")
-    const r = await db.query<{ id: string; name: string | null; kind: string; created_at: Date; last_seen_at: Date | null; public_key: Buffer | null; web_push: boolean; apns: boolean }>(
-      `SELECT d.id, d.name, d.kind, d.created_at, d.last_seen_at, d.public_key,
+    const r = await db.query<{ id: string; name: string | null; kind: string; created_at: Date; last_seen_at: Date | null; public_key: Buffer | null; web_push: boolean; apns: boolean; passkey: boolean }>(
+      `SELECT d.id, d.name, d.kind, d.created_at, d.last_seen_at, d.public_key, d.credential_id IS NOT NULL AS passkey,
               EXISTS (SELECT 1 FROM push_subscriptions s WHERE s.device_id = d.id) AS web_push,
               EXISTS (SELECT 1 FROM apns_tokens t WHERE t.device_id = d.id) AS apns
          FROM devices d WHERE d.subject = $1 AND d.revoked_at IS NULL ORDER BY d.created_at`,
@@ -927,6 +973,8 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
         name: d.name,
         kind: d.kind,
         current: d.id === me.id,
+        // whether it has approved with a passkey yet (a signed-in device without one only reads and denies)
+        ...(d.kind === "watch" ? {} : { passkey: d.passkey }),
         created_at: d.created_at.toISOString(),
         last_seen_at: d.last_seen_at?.toISOString() ?? null,
         push: d.apns ? "apns" : d.web_push ? "web" : null,
@@ -936,18 +984,27 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
   })
 
   /**
-   * Revoking a device. A lost or stolen one can also take along (body flags):
-   * `revoke_passkey`: its signing passkey (it no longer signs in, approves, pairs a watch or deletes
-   * the account, wherever it is synced), with every passkey device that uses it (watches keep their
-   * own key and stay, the owner revokes them apart). Enrolling again needs the identity provider.
+   * Revoking a device. Another device, or revoking a passkey, takes a passkey confirmation (`ticket`
+   * + `webauthn`, purpose revoke_device): a device token alone does not sign the person's other devices
+   * out or revoke their passkey. A lost or stolen one can also take along (body flags):
+   * `revoke_passkey`: the passkey it approves with (it no longer approves, pairs a watch or confirms
+   * a sensitive action, wherever it is synced), with every device that approves with it (watches keep
+   * their own key and stay, the owner revokes them apart). A new passkey needs a new sign-in.
    * `revoke_agent_keys`: the agent keys created on the revoked device(s), as if revoked one by one.
    */
   app.post("/api/devices/:id/revoke", async (c) => {
     const id = c.req.param("id")
     const me = c.get("device")
     const body = await readBody(c)
+    // This device alone is "sign out" (as /api/device/forget), unless it also revokes the passkey.
+    if (id !== me.id || body.revoke_passkey === true) {
+      const exists = await db.query("SELECT 1 FROM devices WHERE id = $1 AND subject = $2 AND revoked_at IS NULL", [id, me.subject])
+      if (!exists.rows[0]) return c.json({ error: "not_found" }, 404)
+      const refused = await stepUp(c, "revoke_device", body)
+      if (refused) return refused
+    }
     const out = await db.tx(async (q) => {
-      const r = await q<{ id: string; kind: string; credential_id: string }>(
+      const r = await q<{ id: string; kind: string; credential_id: string | null }>(
         "UPDATE devices SET revoked_at = now() WHERE id = $1 AND subject = $2 AND revoked_at IS NULL RETURNING id, kind, credential_id",
         [id, me.subject],
       )
@@ -955,7 +1012,7 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
       if (!dev) return null
       const gone = [dev.id]
       let passkey: string | null = null
-      if (body.revoke_passkey === true && dev.kind !== "watch") {
+      if (body.revoke_passkey === true && dev.kind !== "watch" && dev.credential_id) {
         const k = await q<{ id: string }>("UPDATE credentials SET revoked_at = now() WHERE id = $1 AND subject = $2 AND revoked_at IS NULL RETURNING id", [dev.credential_id, me.subject])
         passkey = k.rows[0]?.id ?? null
         const others = await q<{ id: string }>(
@@ -1058,7 +1115,8 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
         ORDER BY rev LIMIT 500`,
       [since, OPEN, subject],
     )
-    const creds = await db.query<{ id: string; transports: string[] | null }>("SELECT id, transports FROM credentials WHERE subject = $1", [subject])
+    // The account's live passkeys: a device without its own yet tries these on its first approval.
+    const creds = await db.query<{ id: string; transports: string[] | null }>("SELECT id, transports FROM credentials WHERE subject = $1 AND revoked_at IS NULL ORDER BY created_at DESC LIMIT 20", [subject])
     const views = r.rows.map(toView)
     const cursor = views.length ? views[views.length - 1]!.rev : since
     return c.json({ decisions: views, cursor, server_time: new Date().toISOString(), credentials: creds.rows.map((x) => ({ id: x.id, transports: x.transports ?? [] })) })
@@ -1082,7 +1140,7 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
     const g: Granted = { decision: "denied", authorization_details: [], comment: typeof body.comment === "string" ? body.comment.slice(0, 2000) : "" }
     const item: BatchItem = { id: row.id, request_hash: row.request_hash, decision: "denied", granted_hash: await grantedHash(g) }
     const dev = c.get("device")
-    const out = await applyBatch(c, [item], new Map([[row.id, g]]), `deny:${randomToken(12)}`, "device", dev.credential_id, null)
+    const out = await applyBatch(c, [item], new Map([[row.id, g]]), `deny:${randomToken(12)}`, "device", dev.credential_id ?? `device:${dev.id}`, null)
     return c.json(out.results[0]!.status === "late" ? { ...out, error: "late" } : out)
   })
 
@@ -1165,7 +1223,7 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
     }
     if (!verified.verified) {
       console.error(`batch refused: signature does not match ${diag()}`)
-      return c.json({ error: "bad_signature", error_description: "the passkey of this device changed and does not match the enrolled one: in Settings, 'Forget this device' and enroll again (then discard and re-approve)" }, 401)
+      return c.json({ error: "bad_signature", error_description: "the passkey on this device does not match the registered one: in Settings, sign out of this device, sign in again and approve to create a new passkey" }, 401)
     }
 
     const newCounter = verified.authenticationInfo.newCounter
@@ -1174,6 +1232,7 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
         // Revoked (or deleted) since the read above: the whole batch rolls back.
         const live = await q("UPDATE credentials SET counter = $2, last_used_at = now() WHERE id = $1 AND subject = $3 AND revoked_at IS NULL RETURNING id", [cred.id, newCounter, dev.subject])
         if (!live.rows[0]) throw new CredentialGone()
+        await bindPasskey(q, dev.id, cred.id)
       }))
     } catch (err) {
       if (err instanceof CredentialGone) return c.json({ error: "unknown_credential", error_description: "passkey not enrolled" }, 401)
@@ -1256,7 +1315,7 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
     return c.json({ ok: true })
   })
 
-  // APNs token of the native app; the device is the same one as the passkey login done inside the app.
+  // APNs token of the native app; the device is the one signed in inside the app.
   app.post("/api/push/apns", async (c) => {
     const body = await readBody(c)
     const token = String(body.token ?? "").toLowerCase()
@@ -1327,6 +1386,9 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
     const name = String(body.name ?? "").trim().toLowerCase()
     if (!AGENT_KEY_NAME.test(name)) return c.json({ error: "invalid_request", error_description: "name: 1 to 40 of a-z, 0-9 and -, starting with a letter or digit" }, 400)
     if (reservedNames.has(name)) return c.json({ error: "invalid_request", error_description: `the name ${name} is reserved on this instance; pick another` }, 400)
+    // A key opens requests in the person's name: creating one takes the passkey, not only a device token.
+    const refused = await stepUp(c, "agent_key", body)
+    if (refused) return refused
     const id = `ak_${randomToken(9)}`
     const secret = `avk_${randomToken(32)}`
     const created = await db.tx(async (q) => {
@@ -1389,42 +1451,14 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
   // ───────────────────── account deletion ─────────────────────
   // Deletes everything of the person on this instance: devices (and their push registrations),
   // passkeys, agent keys, requests (with their receipts, events, standing approvals and pending
-  // deliveries). It takes a fresh assertion of a passkey of the person (a challenge from the options
-  // route). The identity provider account is not Aval's: the operator's integration deletes it.
-
-  app.post("/api/me/delete/options", async (c) => {
-    const dev = c.get("device")
-    const options = await generateAuthenticationOptions({ rpID: cfg.rpId, userVerification: "required", allowCredentials: [{ id: dev.credential_id }] })
-    const ticket = randomToken(18)
-    await purgeExpired(db.query)
-    await db.query("INSERT INTO enroll_tickets (id, kind, subject, challenge, expires_at) VALUES ($1, 'delete', $2, $3, now() + interval '5 minutes')", [ticket, dev.subject, options.challenge])
-    return c.json({ ticket, options })
-  })
+  // deliveries). It takes a passkey confirmation (purpose delete_account). The identity provider
+  // account is not Aval's: the operator's integration deletes it.
 
   app.post("/api/me/delete", async (c) => {
     const body = await readBody(c)
     const dev = c.get("device")
-    const t = await db.query<{ challenge: string }>("DELETE FROM enroll_tickets WHERE id = $1 AND kind = 'delete' AND subject = $2 AND expires_at > now() RETURNING challenge", [String(body.ticket ?? ""), dev.subject])
-    if (!t.rows[0]) return c.json({ error: "invalid_ticket", error_description: "confirmation expired; try again" }, 400)
-    const assertion = body.webauthn as AuthenticationResponseJSON | undefined
-    const cred = assertion?.id
-      ? (await db.query<{ id: string; public_key: Buffer; counter: string; transports: string[] | null }>("SELECT * FROM credentials WHERE id = $1 AND subject = $2 AND revoked_at IS NULL", [assertion.id, dev.subject])).rows[0]
-      : undefined
-    if (!cred) return c.json({ error: "unknown_credential", error_description: "confirm with a passkey of this account" }, 401)
-    let v
-    try {
-      v = await verifyAuthenticationResponse({
-        response: assertion!,
-        expectedChallenge: t.rows[0].challenge,
-        expectedOrigin: webauthnOrigin,
-        expectedRPID: cfg.rpId,
-        credential: { id: cred.id, publicKey: new Uint8Array(cred.public_key), counter: Number(cred.counter), transports: cred.transports ?? undefined },
-        requireUserVerification: true,
-      })
-    } catch (err) {
-      return c.json({ error: "bad_signature", error_description: (err as Error).message }, 401)
-    }
-    if (!v.verified) return c.json({ error: "bad_signature" }, 401)
+    const refused = await stepUp(c, "delete_account", body)
+    if (refused) return refused
     const deleted = await db.tx(async (q) => {
       const counts = await deletePerson(q, dev.subject)
       // Same transaction: the operator learns of every completed deletion (e.g. to delete the identity at the provider).

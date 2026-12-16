@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-only
-// Sign-in at the instance's OIDC provider (authorization code + PKCE, in the browser), only to
-// authorize device enrollment. Returns to /signin with the code.
+// Sign-in at the instance's OIDC provider (authorization code + PKCE, in the browser): the only way
+// a device signs in. Returns to /signin with the code.
 import { b64url } from "../core/b64"
 import { sha256 } from "../core/hash"
 import { href, scoped } from "./base"

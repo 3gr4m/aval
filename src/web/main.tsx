@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 import { render } from "preact"
 import { useCallback, useEffect, useMemo, useState } from "preact/hooks"
-import { startAuthentication, startRegistration } from "@simplewebauthn/browser"
+import { startRegistration } from "@simplewebauthn/browser"
 import { b64url } from "../core/b64"
 import { buildGranted, grantedHash } from "../core/aval"
 import type { DecisionView, Draft } from "../core/types"
-import { Card, decidedViaText, DetailView, FailedActions, onlyQuestions, relTime, ResultNote, type FollowUpFn, type SignedFn } from "./cards"
+import { Card, decidedViaText, DetailView, FailedActions, onlyQuestions, relTime, ResultNote, usePasskeyEpoch, type FollowUpFn, type SignedFn } from "./cards"
 import { api, ApiError, Offline } from "./api"
 import { appPath, href } from "./base"
 import { finishLogin, startLogin } from "./oidc"
+import { NeedPasskey, rememberPasskey, requestPasskeySetup, stepUpOptions, stepUpSign, type Allowed, type StepUpPurpose } from "./passkey"
 import { flushOutbox, prepareBatch, queueDenials, queueFollowUp, signPrepared, type Prepared } from "./sign"
 import { allDecisions, delOutbox, getDraft, idb, kv, outbox, putDraft, saveDecisions, type OutboxBatch } from "./store"
 import { WatchSettings } from "./watch"
@@ -75,21 +76,6 @@ function authnError(e: unknown): string {
   return err.name === "NotAllowedError" ? `Cancelled or refused by the device (${err.message || err.name}).` : String(err.message ?? e)
 }
 
-/** Passkey sign-in options fetched BEFORE the tap: WebAuthn must be called directly from the gesture
- *  (in the iOS app/WKWebView, a fetch in between already invalidates the gesture). Renews before the ticket expires (5 min). */
-function useLoginOptions(enabled = true): Options | null {
-  const [o, setO] = useState<Options | null>(null)
-  useEffect(() => {
-    if (!enabled) return
-    let alive = true
-    const load = () => api<Options>("/api/login/options", { body: {}, auth: false }).then((x) => alive && setO(x)).catch(() => {})
-    void load()
-    const t = setInterval(load, 4 * 60_000)
-    return () => { alive = false; clearInterval(t) }
-  }, [enabled])
-  return o
-}
-
 // ───────────────────────────── screens ─────────────────────────────
 
 /** Links to the operator's Terms and Privacy Policy (only the ones the instance has). */
@@ -120,7 +106,7 @@ function Enroll({ config, error }: { config: Config | null; error: string | null
           setBusy(false)
         }
       }}>Sign in</button>
-      <p class="small">Sign in with your account. Aval signs your approvals with a passkey on this device and its biometrics: the one you already have, or a new one the first time.</p>
+      <p class="small">Sign in with your account. To approve, Aval asks for a passkey on this device (Face ID): the first time, it uses your account's passkey if this device has it, or creates one here.</p>
       {hasPages(config) && <p class="small legal">By continuing you agree to the <PageLinks config={config} />.</p>}
     </main>
   )
@@ -135,119 +121,155 @@ const forgetToken = (token: string) =>
 /** Name of this device in Settings → Devices. */
 const deviceName = () => (native() ? "iPhone (app)" : /iPhone/.test(navigator.userAgent) ? "iPhone" : /Mac/.test(navigator.userAgent) ? "Mac" : "device")
 
-type EnrollOptions = Options & { existing: Options | null }
-
-/**
- * The account's passkeys as this device's own: a passkey on a phone nearby (hybrid, the QR code)
- * would sign in, but every approval after it would need that phone again.
- */
-function onThisDevice(o: Options): Options {
-  const allow = (o.options.allowCredentials ?? []) as { id: string; type: string; transports?: string[] }[]
-  const local = (t?: string[]) => (t?.some((x) => x !== "hybrid") ? t.filter((x) => x !== "hybrid") : t)
-  return { ...o, options: { ...o.options, allowCredentials: allow.map((c) => ({ ...c, transports: local(c.transports) })) } }
+/** A web push subscription of this browser, handed to the new device after signing in again. */
+async function resubscribeWebPush(): Promise<void> {
+  if (native() || typeof Notification === "undefined" || Notification.permission !== "granted" || !("serviceWorker" in navigator)) return
+  const reg = await navigator.serviceWorker.getRegistration(href("/"))
+  const sub = await reg?.pushManager.getSubscription()
+  if (sub) await api("/api/push/subscribe", { body: sub.toJSON() })
 }
 
+/** Back from the sign-in provider: the device is signed in (no passkey: that comes on the first approval). */
 function Callback({ config, onDone }: { config: Config; onDone: (msg: string) => void }) {
-  const [step, setStep] = useState("Checking the sign-in…")
   const [error, setError] = useState<string | null>(null)
-  const [idToken, setIdToken] = useState<{ idToken: string; ticket: string; accessToken?: string } | null>(null)
-  const [enrollOpts, setEnrollOpts] = useState<EnrollOptions | null>(null)
-  /** Set when the account's existing passkey was not used here: a new one is created instead. */
-  const [skipped, setSkipped] = useState<string | null>(null)
-  const [created, setCreated] = useState<{ device_token: string; credential_id: string } | null>(null)
-  const proofOpts = useLoginOptions(!!created)
   useEffect(() => {
-    finishLogin(config.oidc.client_id).then(setIdToken).catch((e) => setError(String(e.message ?? e)))
-  }, [])
-  useEffect(() => {
-    if (!idToken) return
-    setStep("Checking your account…")
-    api<EnrollOptions>("/api/enroll/options", { body: { id_token: idToken.idToken, ticket: idToken.ticket, access_token: idToken.accessToken }, auth: false })
-      .then((o) => { setEnrollOpts(o); setStep("") })
-      .catch((e) => setError(e instanceof ApiError && e.code === "email_not_verified" ? EMAIL_NOT_VERIFIED : e instanceof ApiError ? e.message : String(e.message ?? e)))
-  }, [idToken])
-  const fail = (e: unknown) => {
-    console.error("enrollment", e)
-    setError(e instanceof ApiError ? e.message : authnError(e))
-  }
-  /** The account already has a signing passkey: one biometric check with it, and this device is in. */
-  const useExisting = async () => {
-    if (!enrollOpts?.existing) return
-    const o = onThisDevice(enrollOpts.existing)
-    try {
-      const response = await startAuthentication({ optionsJSON: o.options })
-      const r = await api<{ device_token: string; credential_id: string }>("/api/login/verify", { body: { ticket: o.ticket, response, device_name: deviceName() }, auth: false })
+    void (async () => {
+      const t = await finishLogin(config.oidc.client_id)
+      const r = await api<{ device_token: string; device_id: string }>("/api/signin/finish", { body: { id_token: t.idToken, ticket: t.ticket, access_token: t.accessToken, device_name: deviceName() }, auth: false })
+      // Signing in again on a device that was signed in (e.g. to create its passkey): the old token goes.
+      const old = await kv.get<string>("device_token")
       await kv.set("device_token", r.device_token)
-      await kv.set("credential_id", r.credential_id)
+      await kv.del("apns_token")
+      if (old && old !== r.device_token) await forgetToken(old)
+      await resubscribeWebPush().catch(() => {})
       onDone("Signed in.")
       replace("/")
-    } catch (e) {
-      console.error("existing passkey", e)
-      // The server took the ticket (single use): only a new passkey is left for this sign-in.
-      if (e instanceof ApiError) setEnrollOpts((x) => x && { ...x, existing: null })
-      setSkipped(e instanceof ApiError ? e.message : (e as Error).name === "NotAllowedError" ? "No signing passkey of your account was used on this device." : authnError(e))
-    }
-  }
-  const create = async () => {
-    if (!enrollOpts) return
-    try {
-      setStep("Creating the signing passkey…")
-      const response = await startRegistration({ optionsJSON: enrollOpts.options })
-      const r = await api<{ device_token: string; credential_id: string }>("/api/enroll/verify", { body: { ticket: enrollOpts.ticket, response, device_name: deviceName() }, auth: false })
-      setCreated(r)
-      setStep("Passkey created. It still needs to be confirmed that it signs correctly.")
-    } catch (e) {
-      fail(e)
-    }
-  }
-  const prove = async () => {
-    if (!created || !proofOpts) return
-    let stored = false
-    try {
-      const proof = await startAuthentication({ optionsJSON: { ...proofOpts.options, allowCredentials: [{ id: created.credential_id, type: "public-key", transports: ["internal"] }] } })
-      try {
-        const lv = await api<{ device_token: string }>("/api/login/verify", { body: { ticket: proofOpts.ticket, response: proof, device_name: "proof" }, auth: false })
-        await forgetToken(lv.device_token)
-      } catch (e) {
-        throw new Error("This passkey does not sign correctly (the password manager used seems incompatible). Delete the Aval passkey you just created and enroll again, saving it to the system keychain. Detail: " + ((e as Error).message ?? e))
-      }
-      await kv.set("device_token", created.device_token)
-      await kv.set("credential_id", created.credential_id)
-      stored = true
-      onDone("Device enrolled.")
-      replace("/")
-    } catch (e) {
-      if (!stored) await forgetToken(created.device_token)
-      fail(e)
-    }
-  }
-  const reuse = !!enrollOpts?.existing && skipped === null && !created
+    })().catch((e) => {
+      console.error("sign-in", e)
+      setError(e instanceof ApiError && e.code === "email_not_verified" ? EMAIL_NOT_VERIFIED : e instanceof ApiError ? e.message : String((e as Error).message ?? e))
+    })
+  }, [])
   return (
     <main class="pad">
-      <h1>Signing passkey</h1>
-      {error ? <p class="error">{error}</p> : created ? (
-        <>
-          <p>Signing passkey created. Confirm that it signs correctly (one more Face ID).</p>
-          <button class="primary" disabled={!proofOpts} onClick={prove}>Confirm signing passkey</button>
-        </>
-      ) : reuse ? (
-        <>
-          <p>You are signed in. Your account already has a signing passkey: confirm with it (Face ID) to use Aval on this device.</p>
-          <button class="primary" onClick={useExisting}>Continue with your passkey</button>
-          <p class="small">No passkey of yours on this device? <button class="link" onClick={() => setSkipped("")}>Create a new one</button></p>
-        </>
-      ) : enrollOpts ? (
-        <>
-          {skipped && <p class="hint">{skipped}</p>}
-          <p>{skipped === null ? "You are signed in. Now create your signing passkey on this device (Face ID). Aval uses it only to sign your approvals." : "Create a new signing passkey on this device (Face ID). Aval uses it only to sign your approvals."}</p>
-          <button class="primary" onClick={create}>Create signing passkey</button>
-          {skipped && enrollOpts.existing && <p class="small"><button class="link" onClick={() => setSkipped(null)}>Try your existing passkey again</button></p>}
-          {step && <p class="small">{step}</p>}
-        </>
-      ) : <p>{step}</p>}
+      <h1>Signing in</h1>
+      {error ? <p class="error">{error}</p> : <p>Checking the sign-in…</p>}
       {error && <button onClick={() => { history.replaceState(null, "", href("/")); location.reload() }}>Back</button>}
     </main>
   )
+}
+
+/**
+ * Creating this device's passkey, on its first approval (or when the account's passkey is not on this
+ * device). Options are fetched before the tap. Only within a while after the sign-in: later, the device
+ * signs in again first (a device token alone never adds a passkey).
+ */
+function PasskeySetup({ reason, config, onClose, onMsg }: { reason: NeedPasskey["reason"]; config: Config | null; onClose: () => void; onMsg: (m: string) => void }) {
+  const [opts, setOpts] = useState<Options | null>(null)
+  const [signin, setSignin] = useState(false)
+  const [err, setErr] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [round, setRound] = useState(0)
+  useEffect(() => {
+    let alive = true
+    const load = () =>
+      api<Options>("/api/passkey/register/options", { body: {} })
+        .then((o) => alive && setOpts(o))
+        .catch((e) => {
+          if (!alive) return
+          if (e instanceof ApiError && e.code === "signin_required") setSignin(true)
+          else setErr(e instanceof ApiError ? e.message : String((e as Error).message ?? e))
+        })
+    setOpts(null)
+    void load()
+    const t = setInterval(load, 4 * 60_000)
+    return () => { alive = false; clearInterval(t) }
+  }, [round])
+  const create = async () => {
+    if (!opts) return
+    setBusy(true)
+    setErr(null)
+    try {
+      const response = await startRegistration({ optionsJSON: opts.options }) // first call: Face ID
+      const r = await api<{ credential_id: string; transports: string[] }>("/api/passkey/register/verify", { body: { ticket: opts.ticket, response, device_name: deviceName() } })
+      await rememberPasskey(r.credential_id)
+      const all = (await kv.get<Allowed[]>("credentials")) ?? []
+      if (!all.some((c) => c.id === r.credential_id)) await kv.set("credentials", [{ id: r.credential_id, transports: r.transports }, ...all])
+      dispatchEvent(new Event("aval-passkey-changed"))
+      onMsg("Passkey created on this device. Approve again to sign with it.")
+      onClose()
+    } catch (e) {
+      console.error("passkey creation", e)
+      if (e instanceof ApiError && e.code === "signin_required") setSignin(true)
+      else setErr(e instanceof ApiError ? e.message : authnError(e))
+      setRound((x) => x + 1) // the ticket is single use: new options for another try
+    } finally {
+      setBusy(false)
+    }
+  }
+  const signInAgain = async () => {
+    setBusy(true)
+    try {
+      const s = await api<{ ticket: string; nonce: string }>("/api/signin/start", { body: {}, auth: false })
+      await startLogin(config!.oidc.issuer, config!.oidc.client_id, s, config!.oidc.extra_scopes ?? [])
+    } catch (e) {
+      setErr(e instanceof ApiError ? e.message : String((e as Error).message ?? e))
+      setBusy(false)
+    }
+  }
+  return (
+    <div class="sheet-bg" onClick={(e) => e.target === e.currentTarget && onClose()}>
+      <div class="sheet">
+        <h2>Passkey to approve</h2>
+        {reason === "not_here" && <p class="small">No passkey of your account was used on this device (or Face ID was cancelled). If this device does not have it, create one here.</p>}
+        {signin ? (
+          <>
+            <p>To create a passkey on this device, sign in again first. Then approve again.</p>
+            <div class="actions">
+              <button onClick={onClose}>Cancel</button>
+              <button class="primary" disabled={busy || !config} onClick={() => void signInAgain()}>Sign in again</button>
+            </div>
+          </>
+        ) : (
+          <>
+            <p>Approving takes a passkey on this device (Face ID). Aval uses it only to sign your approvals and to confirm changes to your account.</p>
+            <div class="actions">
+              <button onClick={onClose}>{reason === "not_here" ? "Try again" : "Cancel"}</button>
+              <button class="primary" disabled={busy || !opts} onClick={() => void create()}>Create passkey</button>
+            </div>
+          </>
+        )}
+        {err && <p class="error">{err}</p>}
+      </div>
+    </div>
+  )
+}
+
+/** A sensitive action confirmed with the passkey: options fetched on the first tap, Face ID on the second. */
+function useStepUp(purpose: StepUpPurpose, onMsg: (m: string) => void) {
+  const [opts, setOpts] = useState<Options | null>(null)
+  const prepare = async (): Promise<boolean> => {
+    try {
+      const o = await stepUpOptions(purpose)
+      setOpts(o)
+      return !!o
+    } catch (e) {
+      onMsg(e instanceof ApiError ? e.message : String((e as Error).message ?? e))
+      return false
+    }
+  }
+  /** The confirming tap: Face ID first; then the fields for the action's body (null when cancelled or refused). */
+  const sign = async (): Promise<{ ticket: string; webauthn: unknown } | null> => {
+    const o = opts
+    setOpts(null)
+    if (!o) return null
+    try {
+      return await stepUpSign(o)
+    } catch (e) {
+      onMsg((e as Error).name === "NotAllowedError" ? "Face ID cancelled." : authnError(e))
+      return null
+    }
+  }
+  return { ready: !!opts, prepare, sign, cancel: () => setOpts(null) }
 }
 
 function Inbox(props: { decisions: DecisionView[]; drafts: Record<string, Draft>; queued: Set<string>; select: boolean; onDraft: (id: string, d: Draft | null) => void; onSigned: SignedFn; onFollowUp: FollowUpFn }) {
@@ -316,10 +338,11 @@ function Review({ decisions, drafts, onSigned }: { decisions: DecisionView[]; dr
   const approvals = entries.filter((e) => e.draft.verdict !== "deny")
   const denials = entries.filter((e) => e.draft.verdict === "deny")
   const [prepared, setPrepared] = useState<Prepared | null>(null)
+  const epoch = usePasskeyEpoch()
   useEffect(() => {
     setPrepared(null)
     if (approvals.length) prepareBatch(approvals).then(setPrepared).catch((e) => setError(String(e.message)))
-  }, [entries.length])
+  }, [entries.length, epoch])
   useEffect(() => {
     Promise.all(entries.map(async (e) => [e.view.id, (await grantedHash(await buildGranted(e.view, e.draft))).slice(7, 15)] as const))
       .then((l) => setHashes(Object.fromEntries(l)))
@@ -351,7 +374,8 @@ function Review({ decisions, drafts, onSigned }: { decisions: DecisionView[]; dr
           onSigned(r.sent ? (r.late.length ? `Sent. Arrived late: ${r.late.join(", ")}` : "Signed and sent.") : r.errors.length ? `Error sending: ${r.errors[0]}` : "Signed. Will be sent when online.")
           go("/")
         } catch (e) {
-          setError((e as Error).name === "NotAllowedError" ? "Face ID cancelled." : String((e as Error).message ?? e))
+          if (e instanceof NeedPasskey) requestPasskeySetup(e.reason)
+          else setError((e as Error).name === "NotAllowedError" ? "Face ID cancelled." : String((e as Error).message ?? e))
         } finally {
           setBusy(false)
         }
@@ -425,7 +449,7 @@ function Settings({ config, onMsg }: { config: Config | null; onMsg: (m: string)
 }
 
 // The native app delivers the APNs token on every page load; register it once a device is enrolled
-// (and again right after enrollment/sign-in, which does not reload the page).
+// (and again right after sign-in, which does not reload the page).
 let nativePush: { token: string; env: string } | null = null
 async function registerNativePush(): Promise<void> {
   if (!nativePush || !(await kv.get<string>("device_token"))) return
@@ -440,7 +464,7 @@ addEventListener("aval-native-push", (e) => {
   void registerNativePush().catch(() => {})
 })
 
-interface DeviceRow { id: string; name: string | null; kind: string; current: boolean; created_at: string; last_seen_at: string | null; push: "apns" | "web" | null; fingerprint?: string }
+interface DeviceRow { id: string; name: string | null; kind: string; current: boolean; passkey?: boolean; created_at: string; last_seen_at: string | null; push: "apns" | "web" | null; fingerprint?: string }
 
 async function forgetThisDevice(): Promise<void> {
   await api("/api/device/forget", { body: {} }).catch(() => {})
@@ -497,12 +521,16 @@ function AgentKeys({ onMsg, version }: { onMsg: (m: string) => void; version: nu
   const [name, setName] = useState("")
   const [created, setCreated] = useState<NewAgentKey | null>(null)
   const [busy, setBusy] = useState(false)
+  const step = useStepUp("agent_key", onMsg)
   const load = () => api<AgentKeyList>("/api/agent-keys").then(setList).catch(() => setList(null))
   useEffect(() => void load(), [version])
+  // A new key acts in your name: it takes a passkey confirmation (a device token alone does not create one).
   const create = async () => {
     setBusy(true)
     try {
-      setCreated(await api<NewAgentKey>("/api/agent-keys", { body: { name: name.trim().toLowerCase() } }))
+      const confirmed = await step.sign()
+      if (!confirmed) return
+      setCreated(await api<NewAgentKey>("/api/agent-keys", { body: { name: name.trim().toLowerCase(), ...confirmed } }))
       setName("")
       await load()
     } catch (e) {
@@ -552,8 +580,11 @@ function AgentKeys({ onMsg, version }: { onMsg: (m: string) => void; version: nu
         </div>
       )}
       <div class="actions">
-        <input class="other" placeholder="Key name (e.g. laptop)" maxLength={40} value={name} onInput={(e) => setName((e.currentTarget as HTMLInputElement).value)} />
-        <button disabled={busy || !name.trim()} onClick={() => void create()}>Create key</button>
+        <input class="other" placeholder="Key name (e.g. laptop)" maxLength={40} value={name} disabled={step.ready} onInput={(e) => setName((e.currentTarget as HTMLInputElement).value)} />
+        {step.ready ? <>
+          <button onClick={step.cancel}>Cancel</button>
+          <button class="primary" disabled={busy} onClick={() => void create()}>Confirm with Face ID</button>
+        </> : <button disabled={busy || !name.trim()} onClick={() => { setBusy(true); void step.prepare().finally(() => setBusy(false)) }}>Create key</button>}
       </div>
     </>
   )
@@ -562,23 +593,19 @@ function AgentKeys({ onMsg, version }: { onMsg: (m: string) => void; version: nu
 /** Settings → Delete account: everything of yours on this Aval (devices, passkeys, keys, requests). One passkey check confirms. */
 function DeleteAccount({ onMsg }: { onMsg: (m: string) => void }) {
   // Options are fetched before the confirming tap: WebAuthn must be called right from the gesture.
-  const [opts, setOpts] = useState<Options | null>(null)
+  const step = useStepUp("delete_account", onMsg)
   const prepare = async () => {
     if (!confirm("Delete your account on this Aval? Your devices, signing passkeys, agent keys and requests are deleted. This cannot be undone.")) return
-    try {
-      setOpts(await api<Options>("/api/me/delete/options", { body: {} }))
-    } catch (e) {
-      onMsg(String((e as Error).message ?? e))
-    }
+    await step.prepare()
   }
   const confirmDelete = async () => {
     try {
-      const webauthn = await startAuthentication({ optionsJSON: opts!.options })
-      await api("/api/me/delete", { body: { ticket: opts!.ticket, webauthn } })
+      const confirmed = await step.sign()
+      if (!confirmed) return
+      await api("/api/me/delete", { body: confirmed })
       for (const s of ["kv", "inbox", "drafts", "outbox"] as const) await idb.clear(s)
       location.assign(href("/"))
     } catch (e) {
-      setOpts(null)
       onMsg(e instanceof ApiError ? e.message : authnError(e))
     }
   }
@@ -586,11 +613,11 @@ function DeleteAccount({ onMsg }: { onMsg: (m: string) => void }) {
     <>
       <h2>Account</h2>
       <div class="actions"><button onClick={() => { if (confirm("Forget this device? You will need to sign in again.")) void forgetThisDevice() }}>Sign out</button></div>
-      <p class="small">Signs this device out: it stops receiving notifications and forgets what it stored. Your signing passkey and your requests stay.</p>
-      {opts ? (
+      <p class="small">Signs this device out: it stops receiving notifications and forgets what it stored. Your passkey and your requests stay.</p>
+      {step.ready ? (
         <div class="actions">
-          <button class="deny" onClick={() => void confirmDelete()}>Confirm with your passkey</button>
-          <button onClick={() => setOpts(null)}>Cancel</button>
+          <button class="deny" onClick={() => void confirmDelete()}>Confirm with Face ID</button>
+          <button onClick={step.cancel}>Cancel</button>
         </div>
       ) : (
         <div class="actions"><button class="deny" onClick={() => void prepare()}>Delete account</button></div>
@@ -600,11 +627,31 @@ function DeleteAccount({ onMsg }: { onMsg: (m: string) => void }) {
   )
 }
 
-/** Settings → Devices: every device that decides for you (passkey and watch); any of them can be revoked. */
+/**
+ * Settings → Devices: every device signed in to your account (phones, computers, watches); any of them
+ * can be revoked. Revoking another device, or a passkey, takes a passkey confirmation.
+ */
 function Devices({ onMsg, onKeysRevoked }: { onMsg: (m: string) => void; onKeysRevoked: () => void }) {
   const [list, setList] = useState<DeviceRow[] | null>(null)
+  const [pending, setPending] = useState<{ d: DeviceRow; lost: boolean } | null>(null)
+  const step = useStepUp("revoke_device", onMsg)
   const load = () => api<{ devices: DeviceRow[] }>("/api/devices").then((r) => setList(r.devices)).catch(() => setList(null))
   useEffect(() => void load(), [])
+  const confirmRevoke = async () => {
+    if (!pending) return
+    const { d, lost } = pending
+    setPending(null)
+    const confirmed = await step.sign()
+    if (!confirmed) return
+    try {
+      const r = await api<{ passkey_revoked?: boolean; agent_keys_revoked?: number }>(`/api/devices/${d.id}/revoke`, { body: { ...(lost ? { revoke_passkey: true, revoke_agent_keys: true } : {}), ...confirmed } })
+      onMsg(lost ? `Device revoked${r.passkey_revoked ? ", with its passkey" : ""}${r.agent_keys_revoked ? ` and ${r.agent_keys_revoked} agent key(s)` : ""}.` : "Device revoked.")
+      if (r.agent_keys_revoked) onKeysRevoked()
+    } catch (e) {
+      onMsg(String((e as Error).message ?? e))
+    }
+    await load()
+  }
   const revoke = async (d: DeviceRow) => {
     const label = d.name ?? (d.kind === "watch" ? "the watch" : "the device")
     if (d.current) {
@@ -618,16 +665,9 @@ function Devices({ onMsg, onKeysRevoked }: { onMsg: (m: string) => void; onKeysR
       d.kind !== "watch" &&
       confirm(
         `Was ${label} lost or stolen? OK also revokes its passkey and the agent keys created on it. ` +
-          "If the passkey is synced (iCloud Keychain, Google Password Manager), every device with it is signed out, this one too: you enroll again with your account.",
+          "If the passkey is synced (iCloud Keychain, Google Password Manager), every device with it is signed out, this one too: you sign in again and create a new passkey.",
       )
-    try {
-      const r = await api<{ passkey_revoked?: boolean; agent_keys_revoked?: number }>(`/api/devices/${d.id}/revoke`, { body: lost ? { revoke_passkey: true, revoke_agent_keys: true } : {} })
-      onMsg(lost ? `Device revoked, with its passkey${r.agent_keys_revoked ? ` and ${r.agent_keys_revoked} agent key(s)` : ""}.` : "Device revoked.")
-      if (r.agent_keys_revoked) onKeysRevoked()
-    } catch (e) {
-      onMsg(String((e as Error).message ?? e))
-    }
-    await load()
+    if (await step.prepare()) setPending({ d, lost })
   }
   return (
     <>
@@ -640,11 +680,14 @@ function Devices({ onMsg, onKeysRevoked }: { onMsg: (m: string) => void; onKeysR
             {d.fingerprint ? <span class="small mono"> {d.fingerprint}</span> : null}
             <br />
             <span class="small">
-              {d.kind === "watch" ? "watch" : "passkey"} · {d.push === "apns" ? "app notifications" : d.push === "web" ? "web notifications" : "no notifications"} · since {new Date(d.created_at).toLocaleDateString(undefined)}
+              {d.kind === "watch" ? "watch" : d.passkey ? "passkey" : "signed in, no passkey yet"} · {d.push === "apns" ? "app notifications" : d.push === "web" ? "web notifications" : "no notifications"} · since {new Date(d.created_at).toLocaleDateString(undefined)}
               {d.last_seen_at ? ` · seen ${relTime(d.last_seen_at)}` : ""}
             </span>
           </span>
-          <button class="deny" onClick={() => void revoke(d)}>{d.current ? "Forget" : "Revoke"}</button>
+          {pending?.d.id === d.id && step.ready ? <>
+            <button onClick={() => { setPending(null); step.cancel() }}>Cancel</button>
+            <button class="deny" onClick={() => void confirmRevoke()}>Confirm with Face ID</button>
+          </> : <button class="deny" onClick={() => void revoke(d)}>{d.current ? "Forget" : "Revoke"}</button>}
         </div>
       ))}
       <WatchSettings onMsg={onMsg} onEnrolled={() => void load()} />
@@ -666,6 +709,13 @@ function App() {
   const [syncing, setSyncing] = useState(false)
   const [lastSync, setLastSync] = useState<string | null>(null)
   const [select, setSelect] = useState(false)
+  const [needPasskey, setNeedPasskey] = useState<NeedPasskey["reason"] | null>(null)
+
+  useEffect(() => {
+    const on = (e: Event) => setNeedPasskey((e as CustomEvent<{ reason: NeedPasskey["reason"] }>).detail.reason)
+    addEventListener("aval-need-passkey", on)
+    return () => removeEventListener("aval-need-passkey", on)
+  }, [])
 
   useEffect(() => {
     if (token) void registerNativePush().catch(() => {})
@@ -696,16 +746,18 @@ function App() {
       const r = await api<{ decisions: DecisionView[]; cursor: number; credentials: { id: string; transports: string[] }[] }>(`/api/inbox?since=${since}`)
       await saveDecisions(r.decisions)
       await kv.set("cursor", r.cursor)
+      const before = JSON.stringify((await kv.get("credentials")) ?? [])
       await kv.set("credentials", r.credentials)
+      if (JSON.stringify(r.credentials) !== before) dispatchEvent(new Event("aval-passkey-changed"))
       await kv.set("last_sync", new Date().toISOString())
       setOnline(true)
     } catch (e) {
       if (e instanceof Offline) setOnline(false)
       else if (e instanceof ApiError && e.status === 401) {
-        // Device revoked: clean reset (local enrollment, batches, drafts and inbox) and back to enrollment.
+        // Device revoked: clean reset (local sign-in, batches, drafts and inbox) and back to sign-in.
         for (const k of ["device_token", "credential_id", "credentials", "cursor", "followups"]) await kv.del(k)
         for (const st of ["outbox", "drafts", "inbox"] as const) await idb.clear(st)
-        setMsg("This device was disconnected. Enroll again.")
+        setMsg("This device was signed out. Sign in again.")
         setToken(null)
       } else setMsg(String((e as Error).message))
     } finally {
@@ -801,6 +853,7 @@ function App() {
       {path === "/review" && <Review decisions={decisions} drafts={drafts} onSigned={(m) => { setMsg(m); void reload() }} />}
       {path === "/history" && <History decisions={decisions} />}
       {path === "/settings" && <Settings config={config} onMsg={setMsg} />}
+      {needPasskey && <PasskeySetup reason={needPasskey} config={config} onClose={() => setNeedPasskey(null)} onMsg={setMsg} />}
       {msg && <div class="toast" onClick={() => setMsg(null)}>{msg}</div>}
     </>
   )

@@ -12,6 +12,7 @@ import { IdentityError } from "../src/server/identity.js"
 import { createServer, type Server } from "node:http"
 import { memoryDb } from "./helpers/pglite.js"
 import { SoftAuthenticator } from "./helpers/softauthn.js"
+import { createPasskey, signIn, type Post } from "./helpers/signin.js"
 import { insertLegacy, LEGACY_DETAILS } from "./helpers/legacy.js"
 
 const ORIGIN = "https://aval.test"
@@ -128,18 +129,20 @@ beforeAll(async () => {
 })
 
 describe("device enrollment", () => {
+  const post: Post = (path, body, token) => call("POST", path, { body, token })
   it("refuses an invalid id_token", async () => {
-    expect((await call("POST", "/api/enroll/options", { body: { id_token: "x", ticket: (await call("POST", "/api/signin/start", { body: {} })).body.ticket } })).status).toBe(401)
+    expect((await signIn(post, "x")).status).toBe(401)
   })
-  it("enrolls a passkey and issues a device token", async () => {
-    const o = await call("POST", "/api/enroll/options", { body: { id_token: "id-token-ok", ticket: (await call("POST", "/api/signin/start", { body: {} })).body.ticket } })
-    expect(o.status).toBe(200)
-    const v = await call("POST", "/api/enroll/verify", { body: { ticket: o.body.ticket, response: authn.create(o.body.options.challenge), device_name: "iPhone" } })
-    expect(v.status, JSON.stringify(v.body)).toBe(200)
-    deviceToken = v.body.device_token
+  it("signing in issues a device token at once; the passkey comes after, with that token", async () => {
+    const s = await signIn(post, "id-token-ok")
+    expect(s.status, JSON.stringify(s.body)).toBe(200)
+    deviceToken = s.body.device_token
     expect(deviceToken).toMatch(/^avd_/)
     expect((await device("GET", "/api/inbox")).status).toBe(200)
     expect((await call("GET", "/api/inbox", { token: "avd_fake" })).status).toBe(401)
+    const p = await createPasskey(post, deviceToken, authn)
+    expect(p.status, JSON.stringify(p.body)).toBe(200)
+    expect(p.body.credential_id).toBe(authn.id)
   })
 })
 
@@ -247,18 +250,15 @@ describe("webhooks (Standard Webhooks)", () => {
   })
 })
 
-describe("sign in with a passkey (link opened in the browser) and the decision url", () => {
-  it("an enrolled passkey enrolls another context without OIDC", async () => {
-    const o = await call("POST", "/api/login/options", { body: {} })
-    expect(o.status).toBe(200)
-    const v = await call("POST", "/api/login/verify", { body: { ticket: o.body.ticket, response: authn.get(o.body.options.challenge), device_name: "browser" } })
-    expect(v.status, JSON.stringify(v.body)).toBe(200)
-    expect((await call("GET", "/api/inbox", { token: v.body.device_token })).status).toBe(200)
-    // the ticket is single use; an unknown passkey does not get in
-    expect((await call("POST", "/api/login/verify", { body: { ticket: o.body.ticket, response: authn.get(o.body.options.challenge) } })).status).toBe(400)
-    const o2 = await call("POST", "/api/login/options", { body: {} })
-    const stranger = new SoftAuthenticator(RP, ORIGIN)
-    expect((await call("POST", "/api/login/verify", { body: { ticket: o2.body.ticket, response: stranger.get(o2.body.options.challenge) } })).status).toBe(401)
+describe("signing in is the identity provider alone", () => {
+  it("a passkey no longer signs a device in: the passkey sign-in and enrollment routes are gone", async () => {
+    const devices = Number((await db.query("SELECT count(*)::int AS n FROM devices")).rows[0]?.n)
+    for (const path of ["/api/login/options", "/api/login/verify", "/api/enroll/options", "/api/enroll/verify", "/api/me/delete/options"]) {
+      const r = await call("POST", path, { body: { ticket: "x", response: authn.get("AAAA") } })
+      expect(r.status, path).toBe(401)
+      expect(r.body.error, path).toBe("unauthorized")
+    }
+    expect(Number((await db.query("SELECT count(*)::int AS n FROM devices")).rows[0]?.n)).toBe(devices)
   })
 })
 

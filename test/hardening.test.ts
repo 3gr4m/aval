@@ -16,6 +16,7 @@ import { summarize } from "../src/server/push.js"
 import { receiptSigner } from "../src/server/receipts.js"
 import { memoryDb } from "./helpers/pglite.js"
 import { SoftAuthenticator } from "./helpers/softauthn.js"
+import { confirmWithPasskey, createPasskey, signIn, type Post } from "./helpers/signin.js"
 
 const ORIGIN = "https://aval.test"
 const RP = "aval.test"
@@ -60,15 +61,15 @@ async function call(a: App, method: string, path: string, opts: { body?: unknown
   return { status: res.status, headers: res.headers, body }
 }
 
-/** Enrolls a passkey for `subject` (the stub identity takes "id:<subject>" as the id_token). */
+const poster = (a: App): Post => (path, body, token) => call(a, "POST", path, { body, token })
+/** Signs `subject` in (the stub identity takes "id:<subject>" as the id_token). */
+const signin = (a: App, subject: string) => signIn(poster(a), `id:${subject}`)
+/** Signs `subject` in and creates `authn`'s passkey on that device: the passkey answer, with the device token. */
 async function enroll(a: App, authn: SoftAuthenticator, subject: string) {
-  const o = await call(a, "POST", "/api/enroll/options", { body: { id_token: `id:${subject}`, ticket: (await call(a, "POST", "/api/signin/start", { body: {} })).body.ticket } })
-  expect(o.status, JSON.stringify(o.body)).toBe(200)
-  return call(a, "POST", "/api/enroll/verify", { body: { ticket: o.body.ticket, response: authn.create(o.body.options.challenge), device_name: subject } })
-}
-async function login(a: App, authn: SoftAuthenticator) {
-  const o = await call(a, "POST", "/api/login/options", { body: {} })
-  return call(a, "POST", "/api/login/verify", { body: { ticket: o.body.ticket, response: authn.get(o.body.options.challenge) } })
+  const s = await signin(a, subject)
+  expect(s.status, JSON.stringify(s.body)).toBe(200)
+  const p = await createPasskey(poster(a), s.body.device_token, authn)
+  return { status: p.status, body: { ...p.body, device_token: s.body.device_token as string } }
 }
 
 function watchKey(): string {
@@ -99,7 +100,7 @@ describe("credentials and the allow-list", () => {
   const alice = new SoftAuthenticator(RP, ORIGIN)
   const bob = new SoftAuthenticator(RP, ORIGIN)
 
-  it("an enrollment never takes over a credential id of another subject", async () => {
+  it("creating a passkey never takes over a credential id of another subject", async () => {
     const app = appWith({ allowedSubjects: ["alice", "bob"] })
     expect((await enroll(app, alice, "alice")).status).toBe(200)
     const before = (await db.query<{ subject: string; public_key: Buffer }>("SELECT subject, public_key FROM credentials WHERE id = $1", [alice.id])).rows[0]!
@@ -112,12 +113,14 @@ describe("credentials and the allow-list", () => {
     const after = (await db.query<{ subject: string; public_key: Buffer }>("SELECT subject, public_key FROM credentials WHERE id = $1", [alice.id])).rows[0]!
     expect(after.subject).toBe("alice")
     expect(Buffer.compare(after.public_key, before.public_key)).toBe(0)
-    // no device was created for bob, alice still logs in, the forged key does not
-    expect((await db.query("SELECT 1 FROM devices WHERE subject = 'bob'")).rows).toHaveLength(0)
-    expect((await login(app, alice)).body.device_token).toMatch(/^avd_/)
-    expect((await login(app, forged)).status).toBe(401)
+    // bob's device got no passkey; alice's passkey still confirms, the forged key does not
+    expect((await db.query("SELECT 1 FROM devices WHERE subject = 'bob' AND credential_id IS NOT NULL")).rows).toHaveLength(0)
+    const aliceDevice = (await enroll(app, alice, "alice")).body.device_token
+    const c = await call(app, "POST", "/api/passkey/challenge", { body: { purpose: "agent_key" }, token: aliceDevice })
+    expect((await call(app, "POST", "/api/agent-keys", { body: { name: "k1", ticket: c.body.ticket, webauthn: forged.get(c.body.options.challenge) }, token: aliceDevice })).status).toBe(401)
+    expect((await call(app, "POST", "/api/agent-keys", { body: { name: "k1", ...(await confirmWithPasskey(poster(app), aliceDevice, "agent_key", alice)) }, token: aliceDevice })).status).toBe(201)
     expect((await db.query("SELECT 1 FROM events WHERE kind = 'credential_conflict'")).rows.length).toBeGreaterThan(0)
-    // re-enrolling the same passkey for the same subject still refreshes it
+    // creating the same passkey again for the same subject still refreshes it
     expect((await enroll(app, alice, "alice")).status).toBe(200)
   })
 
@@ -131,18 +134,19 @@ describe("credentials and the allow-list", () => {
     const inbox = await call(onlyAlice, "GET", "/api/inbox", { token })
     expect(inbox.status).toBe(403)
     expect(inbox.body.error).toBe("subject_not_allowed")
-    expect((await login(onlyAlice, bob)).status).toBe(403)
-    expect((await login(onlyAlice, alice)).status).toBe(200)
+    expect((await signin(onlyAlice, "bob")).status).toBe(403)
+    expect((await createPasskey(poster(onlyAlice), token, bob)).status).toBe(403)
+    expect((await signin(onlyAlice, "alice")).status).toBe(200)
     // no allow-list configured: no check beyond enrollment
     expect((await call(appWith(), "GET", "/api/inbox", { token })).status).toBe(200)
   })
 })
 
 describe("routes anyone can call", () => {
-  it("expired login and enrollment tickets are purged", async () => {
+  it("expired sign-in and passkey tickets are purged", async () => {
     const app = appWith()
     for (let i = 0; i < 5; i++) await db.query("INSERT INTO enroll_tickets (id, subject, challenge, expires_at) VALUES ($1, '*login*', 'c', now() - interval '1 minute')", [`old-${i}`])
-    expect((await call(app, "POST", "/api/login/options", { body: {} })).status).toBe(200)
+    expect((await call(app, "POST", "/api/signin/start", { body: {} })).status).toBe(200)
     expect((await db.query("SELECT 1 FROM enroll_tickets WHERE expires_at <= now()")).rows).toHaveLength(0)
     expect((await db.query("SELECT 1 FROM enroll_tickets")).rows.length).toBeGreaterThan(0)
   })
@@ -156,14 +160,16 @@ describe("routes anyone can call", () => {
 
   it("rate limit per client address, from the configured header", async () => {
     const app = appWith({ openRateLimit: 3, clientIpHeader: "x-real-ip" })
-    for (let i = 0; i < 3; i++) expect((await call(app, "POST", "/api/login/options", { body: {}, ip: "198.51.100.7" })).status).toBe(200)
-    const over = await call(app, "POST", "/api/enroll/options", { body: { id_token: "id:alice", ticket: (await call(app, "POST", "/api/signin/start", { body: {}, ip: "198.51.100.7" })).body.ticket }, ip: "198.51.100.7" })
+    for (let i = 0; i < 3; i++) expect((await call(app, "POST", "/api/signin/start", { body: {}, ip: "198.51.100.7" })).status).toBe(200)
+    const over = await call(app, "POST", "/api/signin/start", { body: {}, ip: "198.51.100.7" })
     expect(over.status).toBe(429)
     expect(over.body.error).toBe("slow_down")
     expect(Number(over.headers.get("retry-after"))).toBeGreaterThan(0)
+    // watch pairing has its own budget at the same address
+    for (let i = 0; i < 3; i++) expect((await call(app, "POST", "/api/watch/enroll/start", { body: { public_key: watchKey() }, ip: "198.51.100.7" })).status).toBe(200)
     expect((await call(app, "POST", "/api/watch/enroll/start", { body: { public_key: watchKey() }, ip: "198.51.100.7" })).status).toBe(429)
     // another address is not affected; authenticated routes are not limited
-    expect((await call(app, "POST", "/api/login/options", { body: {}, ip: "203.0.113.9" })).status).toBe(200)
+    expect((await call(app, "POST", "/api/signin/start", { body: {}, ip: "203.0.113.9" })).status).toBe(200)
     expect((await call(app, "GET", "/api/config", { ip: "198.51.100.7" })).status).toBe(200)
     const lim = new RateLimiter(1, 1000)
     expect(lim.hit("k", 0)).toBe(0)
@@ -202,15 +208,15 @@ describe("request bodies and headers", () => {
   it("bodies over the limit are refused before they are read, on every route", async () => {
     const app = appWith()
     const big = JSON.stringify({ pad: "x".repeat(300 * 1024) })
-    for (const [path, token] of [["/api/login/options", undefined], ["/api/enroll/verify", undefined], ["/v2/requests", SECRET], ["/mcp", SECRET]] as const) {
+    for (const [path, token] of [["/api/signin/start", undefined], ["/api/signin/finish", undefined], ["/v2/requests", SECRET], ["/mcp", SECRET]] as const) {
       const r = await call(app, "POST", path, { raw: big, token })
       expect(r.status, path).toBe(413)
     }
-    expect((await call(app, "POST", "/api/login/options", { raw: big })).body.error).toBe("payload_too_large")
+    expect((await call(app, "POST", "/api/signin/start", { raw: big })).body.error).toBe("payload_too_large")
     // configurable
     const small = appWith({ maxBodyBytes: 100 })
-    expect((await call(small, "POST", "/api/login/options", { raw: JSON.stringify({ pad: "x".repeat(200) }) })).status).toBe(413)
-    expect((await call(small, "POST", "/api/login/options", { body: {} })).status).toBe(200)
+    expect((await call(small, "POST", "/api/signin/start", { raw: JSON.stringify({ pad: "x".repeat(200) }) })).status).toBe(413)
+    expect((await call(small, "POST", "/api/signin/start", { body: {} })).status).toBe(200)
   })
 
   it("security headers on every response: CSP without inline scripts, no framing, no sniffing, no referrer", async () => {
