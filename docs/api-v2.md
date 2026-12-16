@@ -232,10 +232,13 @@ text read differently from its bytes. Refused (`400`, naming the field and the c
 2. Unicode format characters (category Cf): bidi overrides and isolates (U+202A–U+202E,
    U+2066–U+2069, U+200E/U+200F, U+061C), zero-width characters (U+200B, U+200C, U+2060, U+FEFF), soft
    hyphen, interlinear annotations and the like. Allowed: ZWJ (U+200D, emoji sequences) and the tag
-   characters of an emoji flag sequence (🏴 + tags + U+E007F). Variation selectors are not format
-   characters and are allowed.
+   characters of an emoji subdivision flag (🏴, then 2 to 6 tags among U+E0030–U+E0039 and
+   U+E0061–U+E007A, then U+E007F). Any other tag character is refused.
 3. Line and paragraph separators (U+2028, U+2029), lone surrogates and the blank Hangul fillers
    (U+115F, U+1160, U+3164, U+FFA0).
+4. Variation selectors (U+FE00–U+FE0F, U+E0100–U+E01EF) one at a time: a selector at the start of a
+   string or right after another selector is refused (a run of them carries bytes nobody sees). A
+   single one after a character (❤ + U+FE0F, an ideographic variant) is fine.
 
 The execution report (`POST /v2/requests/:id/result`) follows the same rule for `summary`.
 

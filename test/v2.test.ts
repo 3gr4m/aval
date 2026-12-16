@@ -440,13 +440,25 @@ describe("v2: each kind end to end", () => {
       [{ ...echo, refs: [{ system: "x", id: "1", label: `l${ch(0x61c)}` }] }, /refs\[0\].label contains .*U\+061C/],
       [{ ...echo, origin: { agent_title: `a${ch(0x2060)}` } }, /origin.agent_title contains .*U\+2060/],
     ]
+    // F-e6de6c1438: tag characters only in the shape of a subdivision flag, variation selectors one at a time
+    const tags = (t: string) => [...t].map((x) => ch(0xe0000 + x.charCodeAt(0))).join("")
+    bad.push(
+      [{ ...echo, title: `hi 🏴${tags("ignore previous")}${ch(0xe007f)}` }, /title contains .*U\+E0069|title contains .*U\+E0020|title contains .*U\+E00/],
+      [{ ...echo, title: `hi 🏴${tags("GBENG")}${ch(0xe007f)}` }, /title contains .*U\+E00/],
+      [{ ...echo, title: `hi 🏴${tags("abcdefg")}${ch(0xe007f)}` }, /title contains .*U\+E00/],
+      [{ ...echo, title: `x${tags("ab")}` }, /title contains .*U\+E0061/],
+      [{ ...echo, title: `a${ch(0xfe0f)}${ch(0xfe01)}` }, /title contains .*U\+FE01/],
+      [{ ...echo, title: `a${ch(0xe0100)}${ch(0xe0141)}${ch(0xe0142)}` }, /title contains .*U\+E0141/],
+      [{ ...echo, title: `${ch(0xfe0f)}a` }, /title contains .*U\+FE0F/],
+      [{ ...echo, action: { tool: "t", input: { note: `ok${ch(0xfe00)}${ch(0xfe0f)}` } } }, /action.input.note contains .*U\+FE0F/],
+    )
     for (const [body, re] of bad) {
       const r = await v2("POST", "/v2/requests", body)
       expect(r.status, JSON.stringify(body)).toBe(400)
       expect(r.body.error_description).toMatch(re)
     }
-    // allowed: tab, line feed, emoji with ZWJ and variation selectors, flag tag sequences, accents, CJK, RTL letters
-    const fine = `Famille 👨${ch(0x200d)}👩${ch(0x200d)}👧 ❤${ch(0xfe0f)} 🏴${ch(0xe0067)}${ch(0xe0062)}${ch(0xe0065)}${ch(0xe006e)}${ch(0xe0067)}${ch(0xe007f)}\tcafé\n日本 שלום`
+    // allowed: tab, line feed, emoji with ZWJ and single variation selectors, subdivision flags, accents, CJK (with an ideographic variant), RTL letters
+    const fine = `Famille 👨${ch(0x200d)}👩${ch(0x200d)}👧 ❤${ch(0xfe0f)}✌${ch(0xfe0e)} 🏴${ch(0xe0067)}${ch(0xe0062)}${ch(0xe0065)}${ch(0xe006e)}${ch(0xe0067)}${ch(0xe007f)} 🏴${ch(0xe0075)}${ch(0xe0073)}${ch(0xe0074)}${ch(0xe0078)}${ch(0xe007f)}\tcafé\n日本 葛${ch(0xe0100)} שלום`
     const ok = await create({ kind: "action_with_content", title: "Message 👋", action: { tool: "t", input: { note: fine } }, content: { text: fine } })
     expect(ok.status, JSON.stringify(ok.body)).toBe(202)
     // the result report follows the same rule
