@@ -104,7 +104,16 @@ describe("text rules", () => {
       expect(forbiddenChar(`a${ch(c)}b`), code).toBe(code)
     }
     // tag characters outside a flag sequence are refused even next to one
-    expect(forbiddenChar(`🏴${ch(0xe0067)}${ch(0xe007f)} ${ch(0xe0068)}`)).toBe("U+E0068")
+    expect(forbiddenChar(`🏴${ch(0xe0067)}${ch(0xe0062)}${ch(0xe007f)} ${ch(0xe0068)}`)).toBe("U+E0068")
+    // a flag sequence is 2 to 6 lowercase letter or digit tags: one tag, uppercase or punctuation tags,
+    // or a long run (invisible bytes) are refused
+    expect(forbiddenChar(`🏴${ch(0xe0067)}${ch(0xe007f)}`)).toBe("U+E0067")
+    expect(forbiddenChar(`🏴${ch(0xe0047)}${ch(0xe0042)}${ch(0xe007f)}`)).toBe("U+E0047")
+    expect(forbiddenChar(`🏴${"abcdefgh".split("").map((c) => ch(0xe0000 + c.charCodeAt(0))).join("")}${ch(0xe007f)}`)).toBe("U+E0061")
+    // one variation selector after a character is fine; a run of them, or one at the start, is not
+    expect(forbiddenChar(`❤${ch(0xfe0f)} 葛${ch(0xe0100)}`)).toBeNull()
+    expect(forbiddenChar(`a${ch(0xfe0f)}${ch(0xfe0e)}`)).toBe("U+FE0E")
+    expect(forbiddenChar(`${ch(0xe0101)}hi`)).toBe("U+E0101")
     expect(forbiddenChar(`x${String.fromCharCode(0xdc00)}`)).toBe("U+DC00")
   })
 })
