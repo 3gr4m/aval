@@ -1,10 +1,12 @@
-# Publication guard: every commit must use a noreply identity, and no file may contain terms
-# from the maintainers' private denylist (kept as a repository secret, never in the tree).
+# Publication guard: every commit and tag must use a noreply identity, and no file, commit message,
+# name or tag, in any commit of any pushed ref, may contain terms from the maintainers' private
+# denylist (kept as a repository secret, never in the tree). Runs for every branch and tag pushed.
 name: guard
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: ['**']
+    tags: ['**']
 permissions:
   contents: read
 jobs:
@@ -17,18 +19,28 @@ jobs:
           # On pull_request, check the PR's own commits: the default ref is GitHub's synthetic merge
           # commit, authored with the PR author's account e-mail, which is never pushed to main.
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - name: Commit identities are noreply
+      - name: Commit and tag identities are noreply
         run: |
-          bad=$(git log --format='%h %ae %ce' | awk '$2 !~ /(^noreply@github\.com|@users\.noreply\.github\.com)$/ || $3 !~ /(^noreply@github\.com|@users\.noreply\.github\.com)$/')
+          bad=$(git log --all --format='%h %ae %ce' | awk '$2 !~ /(^noreply@github\.com|@users\.noreply\.github\.com)$/ || $3 !~ /(^noreply@github\.com|@users\.noreply\.github\.com)$/')
           if [ -n "$bad" ]; then echo "::error::commits with a non-noreply identity:"; echo "$bad" | cut -d' ' -f1; exit 1; fi
+          # annotated tags carry a tagger (lightweight tags have none)
+          badtags=$(git for-each-ref refs/tags --format='%(refname:short) %(taggeremail)' | tr -d '<>' | awk 'NF == 2 && $2 !~ /(^noreply@github\.com|@users\.noreply\.github\.com)$/ { print $1 }')
+          if [ -n "$badtags" ]; then echo "::error::tags with a non-noreply tagger:"; echo "$badtags"; exit 1; fi
       - name: Private denylist
         env:
           DENYLIST: ${{ secrets.PUBLIC_DENYLIST }}
         run: |
           if [ -z "$DENYLIST" ]; then echo "::notice::no denylist available (fork PR): skipped"; exit 0; fi
-          if git grep -qiE "$DENYLIST" -- . ':!package-lock.json'; then
-            echo "::error::files match the private denylist (paths only):"; git grep -liE "$DENYLIST" -- . ':!package-lock.json'; exit 1
+          # every version of every file in the history of every fetched ref (paths and commits only)
+          hits=$(git rev-list --all | xargs -r -n 100 sh -c 'git grep -liE "$DENYLIST" "$@" -- . ":!package-lock.json"' grep || true)
+          if [ -n "$hits" ]; then
+            echo "::error::files match the private denylist (commit:path only):"; echo "$hits" | sort -u; exit 1
           fi
+          # commit messages (trailers included), author and committer names, tag names and messages
+          bad=$(git rev-list --all | while read -r c; do git log -1 --format='%an%n%cn%n%B' "$c" | grep -qiE "$DENYLIST" && git rev-parse --short "$c"; done || true)
+          if [ -n "$bad" ]; then echo "::error::commit metadata matches the private denylist (commits only):"; echo "$bad"; exit 1; fi
+          badtags=$(git for-each-ref refs/tags --format='%(refname)' | while read -r t; do { echo "$t"; git for-each-ref "$t" --format='%(taggername)%0a%(contents)'; } | grep -qiE "$DENYLIST" && echo "$t"; done || true)
+          if [ -n "$badtags" ]; then echo "::error::tags match the private denylist (tag refs only):"; echo "$badtags"; exit 1; fi
       - name: Secrets (gitleaks, whole history)
         run: |
           curl -sSfL https://github.com/gitleaks/gitleaks/releases/download/v8.30.0/gitleaks_8.30.0_linux_x64.tar.gz | tar -xz gitleaks
