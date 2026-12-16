@@ -324,10 +324,12 @@ export async function parseV2Request(raw: unknown, client: string): Promise<V2Re
     const requesterInput = input
     let editable: string[] | undefined
     let fields: ContentField[] | undefined
+    // Content keys only ever come from `content` (a card draws them as content, not as input rows):
+    // in any other kind they would be signed without being shown.
+    const reserved = Object.keys(input).find(isContentKey)
+    if (reserved) throw new V2Error(`action.input.${reserved} is reserved for the content of kind action_with_content ("content" and "content:*")`)
     if (kind === "action_with_content") {
       if (body.content === undefined) throw new V2Error("content is required for kind action_with_content")
-      const reserved = Object.keys(input).find(isContentKey)
-      if (reserved) throw new V2Error(`action.input.${reserved} is reserved for the content of kind action_with_content ("content" and "content:*")`)
       const c = parseContent(body.content)
       input = { ...input, ...c.input }
       if (c.editable.length) editable = c.editable
@@ -342,7 +344,10 @@ export async function parseV2Request(raw: unknown, client: string): Promise<V2Re
     for (const [i, raw] of body.actions.entries()) {
       // approve-all only: no content, no editable fields
       const a = obj(raw, `actions[${i}]`, ["tool", "input"])
-      details.push(await actionDetail(text(a.tool, `actions[${i}].tool`, 120)!, jsonInput(a.input ?? {}, `actions[${i}].input`), location))
+      const input = jsonInput(a.input ?? {}, `actions[${i}].input`)
+      const reserved = Object.keys(input).find(isContentKey)
+      if (reserved) throw new V2Error(`actions[${i}].input.${reserved} is reserved for the content of kind action_with_content ("content" and "content:*")`)
+      details.push(await actionDetail(text(a.tool, `actions[${i}].tool`, 120)!, input, location))
     }
   }
 
@@ -475,7 +480,7 @@ export interface V2Context {
 
 /** What a v2 operation answers: the HTTP status and the JSON body (HTTP and MCP render it their way). */
 export interface V2Outcome {
-  status: 200 | 202 | 400 | 403 | 404 | 409 | 429
+  status: 200 | 202 | 400 | 401 | 403 | 404 | 409 | 429
   body: Record<string, unknown>
 }
 
@@ -513,8 +518,19 @@ export interface V2Service {
 /** The credential id of a requester: its agent key id, or `env:<name>` for an env credential. */
 export const credentialOf = (who: Requester): string => who.key ?? `env:${who.client}`
 
-/** The requester of a stored row (its credential name and owner). */
-const requesterOf = (row: DecisionRow): Requester => ({ client: row.client, owner: row.owner_subject ?? "" })
+/** The requester of a stored row (its credential name, owner and agent key). */
+const requesterOf = (row: DecisionRow): Requester => ({
+  client: row.client,
+  owner: row.owner_subject ?? "",
+  ...(row.credential_id?.startsWith("ak_") ? { key: row.credential_id } : {}),
+})
+
+/**
+ * The agent routes see a request only through the credential that opened it: an agent key by its id
+ * (a new key that reuses a revoked key's name starts with nothing), an env credential as `env:<name>`.
+ * Rows from before credential ids count as the env credential of their name.
+ */
+const BY_CREDENTIAL = "coalesce(credential_id, 'env:' || client)"
 
 interface StandingRow {
   id: string
@@ -535,7 +551,7 @@ interface StandingRow {
   revoked_at: Date | null
 }
 
-function invalid(description: string, status: 400 | 403 | 404 | 409 | 429 = 400, error = "invalid_request"): V2Outcome {
+function invalid(description: string, status: 400 | 401 | 403 | 404 | 409 | 429 = 400, error = "invalid_request"): V2Outcome {
   return { status, body: { error, error_description: description } }
 }
 
@@ -580,7 +596,10 @@ export function createV2Service(ctx: V2Context): V2Service {
   const result = (row: DecisionRow) => v2Result(row, receipts, ctx.publicOrigin)
 
   async function load(id: string, who: Requester): Promise<DecisionRow | null> {
-    const r = await db.query<DecisionRow>("SELECT * FROM decisions WHERE id = $1 AND client = $2 AND owner_subject = $3 AND api_version = 2", [id.toUpperCase(), who.client, who.owner])
+    const r = await db.query<DecisionRow>(
+      `SELECT * FROM decisions WHERE id = $1 AND client = $2 AND owner_subject = $3 AND ${BY_CREDENTIAL} = $4 AND api_version = 2`,
+      [id.toUpperCase(), who.client, who.owner, credentialOf(who)],
+    )
     return r.rows[0] ?? null
   }
 
@@ -606,6 +625,11 @@ export function createV2Service(ctx: V2Context): V2Service {
         const fresh = await load(row.id, requesterOf(row))
         if (!fresh) return invalid("the request no longer exists", 404, "not_found") // e.g. its owner deleted the account
         row = await ctx.expireIfDue(fresh)
+      }
+      // The key may have been revoked while this call waited: no result (nor receipt) for it.
+      if (row.credential_id?.startsWith("ak_")) {
+        const live = await db.query("SELECT 1 FROM agent_credentials WHERE id = $1 AND revoked_at IS NULL", [row.credential_id])
+        if (!live.rows[0]) return invalid("this agent key was revoked", 401, "invalid_client")
       }
       if (OPEN.includes(row.state)) return { status: 202, body: { id: row.id, kind: row.kind, state: "pending", retry_after: waitS > 0 ? 0 : 5, ...urlOf(row.id) } }
       return { status: 200, body: await result(row) }
@@ -653,7 +677,7 @@ export function createV2Service(ctx: V2Context): V2Service {
    * revocation under the row lock), so concurrent requests never exceed the uses. Returns null when
    * nothing matches (or the last use was just taken): the request then goes to the approver.
    */
-  async function useStanding(who: Requester, p: V2Request, secret: string | null): Promise<DecisionRow | null> {
+  async function useStanding(who: Requester, p: V2Request, secret: string | null, caps: (q: Db["query"]) => Promise<V2Outcome | null>): Promise<DecisionRow | V2Outcome | null> {
     const client = who.client
     const d = p.details[0] as ActionDetail
     const hash = await standingHash(p.kind, d)
@@ -666,7 +690,9 @@ export function createV2Service(ctx: V2Context): V2Service {
       const orig = (await db.query<DecisionRow>("SELECT * FROM decisions WHERE id = $1", [s.decision_id])).rows[0]
       const original = orig ? await receipts.issue(orig) : { error: "original decision missing" }
       if ("error" in original) continue
-      const row = await db.tx(async (q) => {
+      const row = await db.tx(async (q): Promise<DecisionRow | V2Outcome | null> => {
+        const refused = await caps(q)
+        if (refused) return refused
         const u = await q<StandingRow>(
           `UPDATE standing_approvals SET uses_left = uses_left - 1, uses_count = uses_count + 1, last_used_at = now()
             WHERE id = $1 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now()) AND (uses_left IS NULL OR uses_left > 0)
@@ -724,18 +750,31 @@ export function createV2Service(ctx: V2Context): V2Service {
       if (err instanceof V2Error || err instanceof CallbackUrlError) return invalid(err.message)
       throw err
     }
-    const counts = await db.query<{ open: string; hour: string }>(
-      `SELECT count(*) FILTER (WHERE state = ANY($2)) AS open, count(*) FILTER (WHERE created_at > now() - interval '1 hour') AS hour FROM decisions WHERE client = $1 AND owner_subject = $3`,
-      [client, OPEN, who.owner],
-    )
-    const { open, hour } = counts.rows[0]!
-    if (Number(open) >= limits.maxPending) return invalid(`${open} requests already open (max ${limits.maxPending})`, 429, "slow_down")
-    if (Number(hour) >= limits.perHour) return invalid(`limit of ${limits.perHour} requests per hour`, 429, "slow_down")
+    /**
+     * The credential's caps (maxPending, perHour), counted and enforced inside the inserting
+     * transaction under a lock per owner and credential name: concurrent opens cannot all pass on
+     * the same count. Returns the refusal, or null.
+     */
+    const overCredentialCaps = async (q: Db["query"]): Promise<V2Outcome | null> => {
+      await q("SELECT pg_advisory_xact_lock(hashtext($1))", [`client-requests:${who.owner}\n${client}`])
+      const counts = await q<{ open: string; hour: string }>(
+        `SELECT count(*) FILTER (WHERE state = ANY($2)) AS open, count(*) FILTER (WHERE created_at > now() - interval '1 hour') AS hour FROM decisions WHERE client = $1 AND owner_subject = $3`,
+        [client, OPEN, who.owner],
+      )
+      const { open, hour } = counts.rows[0]!
+      if (Number(open) >= limits.maxPending) return invalid(`${open} requests already open (max ${limits.maxPending})`, 429, "slow_down")
+      if (Number(hour) >= limits.perHour) return invalid(`limit of ${limits.perHour} requests per hour`, 429, "slow_down")
+      return null
+    }
+    // Early answer (no lock): most refusals stop here; the transaction below decides.
+    const early = await overCredentialCaps(db.query)
+    if (early) return early
     const secret = p.callback ? newCallbackSecret() : null
 
     // A request that asks for a standing approval itself always goes to the approver.
     if ((p.kind === "action" || p.kind === "action_with_content") && !p.standing) {
-      const row = await useStanding(who, p, secret)
+      const row = await useStanding(who, p, secret, overCredentialCaps)
+      if (row && "status" in row) return row
       if (row) {
         if (secret) {
           push.kick() // delivers the callback
@@ -747,6 +786,8 @@ export function createV2Service(ctx: V2Context): V2Service {
 
     const perHour = ctx.personRequestsPerHour
     const row = await db.tx(async (q) => {
+      const refused = await overCredentialCaps(q)
+      if (refused) return { refused }
       if (perHour) {
         // Counted in the database (all replicas see it), serialized per person. Standing approvals
         // (which reach nobody) neither count nor get refused: they returned above.
@@ -765,6 +806,7 @@ export function createV2Service(ctx: V2Context): V2Service {
       await emitter.decision(q, "decision.pending", row)
       return row
     })
+    if ("refused" in row && row.refused) return row.refused
     if ("retryAfter" in row) {
       return { status: 429, body: { error: "slow_down", error_description: `limit of ${perHour} requests per hour for this person (all agent keys together); retry in ${row.retryAfter} s`, retry_after: row.retryAfter } }
     }
@@ -780,8 +822,8 @@ export function createV2Service(ctx: V2Context): V2Service {
   }
 
   async function list(who: Requester, f: V2ListFilters): Promise<V2Outcome> {
-    const where = ["client = $1", "owner_subject = $2", "api_version = 2"]
-    const args: unknown[] = [who.client, who.owner]
+    const where = ["client = $1", "owner_subject = $2", `${BY_CREDENTIAL} = $3`, "api_version = 2"]
+    const args: unknown[] = [who.client, who.owner, credentialOf(who)]
     const add = (sql: string, v: unknown) => {
       args.push(v)
       where.push(sql.replace("?", `$${args.length}`))
@@ -813,8 +855,8 @@ export function createV2Service(ctx: V2Context): V2Service {
   async function cancel(who: Requester, id: string): Promise<V2Outcome> {
     const row = await db.tx(async (q) => {
       const r = await q<DecisionRow>(
-        "UPDATE decisions SET state = 'cancelled', rev = nextval('rev_seq') WHERE id = $1 AND client = $2 AND owner_subject = $4 AND api_version = 2 AND state = ANY($3) RETURNING *",
-        [id.toUpperCase(), who.client, OPEN, who.owner],
+        `UPDATE decisions SET state = 'cancelled', rev = nextval('rev_seq') WHERE id = $1 AND client = $2 AND owner_subject = $4 AND ${BY_CREDENTIAL} = $5 AND api_version = 2 AND state = ANY($3) RETURNING *`,
+        [id.toUpperCase(), who.client, OPEN, who.owner, credentialOf(who)],
       )
       if (!r.rows[0]) return null
       await logEvent(q, r.rows[0].id, "cancelled", { by: who.client })

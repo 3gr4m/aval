@@ -38,7 +38,7 @@ import { parseWatchKey, publicKeySha256, verifyWatchSig, WatchKeyError } from ".
 import { enqueueCallback, enqueueSignal } from "./callbacks.js"
 import { mountV2, onV2Decided, type Requester } from "./v2.js"
 import { mountMcp } from "./mcp.js"
-import { clientAddress, DEFAULT_MAX_BODY_BYTES, DEFAULT_OPEN_RATE_LIMIT, purgeExpired, RateLimiter } from "./limits.js"
+import { clientAddress, DEFAULT_MAX_BODY_BYTES, DEFAULT_OPEN_RATE_LIMIT, purgeExpired, RateLimiter, siteBucket } from "./limits.js"
 
 export interface AppConfig {
   /**
@@ -129,14 +129,21 @@ type Vars = { client: string; requester: Requester; device: { id: string; subjec
 
 /** Pending watch enrollments live this long (pairing code shown on the watch). */
 const WATCH_ENROLL_TTL_MIN = 10
-/** Live enrollments at most (the start route is unauthenticated), in all and per client address. */
-const WATCH_ENROLL_MAX = 200
+/**
+ * Live enrollments at most (the start route is unauthenticated), in all and per client address (an
+ * IPv6 client counts as its /48 here). The overall cap only bounds the table: it is far above what one
+ * party can hold with 3 per address, so filling it takes thousands of addresses.
+ */
+const WATCH_ENROLL_MAX = 5000
 const WATCH_ENROLL_PER_SOURCE = 3
 
 /** Routes a watch device token may call (the rest of /api/* is for web devices). */
 const WATCH_ROUTES = [/^\/api\/inbox$/, /^\/api\/batches$/, /^\/api\/decisions\/[^/]+(\/nudge|\/deny)?$/, /^\/api\/device\/forget$/]
 
 const OPEN = ["pending", "delivered"]
+
+/** The passkey was revoked or deleted between its read and the transaction that uses it. */
+class CredentialGone extends Error {}
 
 /**
  * ON CONFLICT guard for a push endpoint/APNs token already registered: it moves to the calling device
@@ -377,6 +384,8 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
     if (!policy.resourceServers[client]) return c.json({ error: "unauthorized_client", error_description: `${client} is not a resource server` }, 403)
     // An env credential: it acts for the default owner (it only sees that person's receipts).
     if (!defaultOwner) return c.json({ error: "invalid_client", error_description: "this credential has no owner (the operator sets AVAL_DEFAULT_OWNER)" }, 401)
+    // Stopping the owner (blocked or out of the allow-list) stops the resource servers at once too.
+    if (!subjectAllowed(defaultOwner)) return c.json({ error: "subject_not_allowed", error_description: "the owner of this credential can no longer use this instance" }, 403)
     c.set("client", client)
     await next()
   })
@@ -402,6 +411,11 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
       )
       const row = r.rows[0]
       if (!row || row.id !== claims.decision_id || audienceOf(row) !== aud || row.owner_subject !== defaultOwner) return { status: 404 as const, body: { error: "no_grant" } }
+      // A receipt of an agent key revoked since: not redeemed (revocation also expires it, this covers the rest).
+      if (row.credential_id?.startsWith("ak_")) {
+        const live = await q("SELECT 1 FROM agent_credentials WHERE id = $1 AND revoked_at IS NULL", [row.credential_id])
+        if (!live.rows[0]) return { status: 409 as const, body: { error: "revoked", error_description: "the agent key of this request was revoked" } }
+      }
       if (rs.origins && !rs.origins.includes(row.client)) return { status: 403 as const, body: { error: "forbidden_origin", error_description: `${rsName} does not serve requests from ${row.client}` } }
       if (row.exp.getTime() <= Date.now()) return { status: 409 as const, body: { error: "expired", error_description: "receipt expired" } }
       if (row.uses >= row.max_uses) return { status: 409 as const, body: { error: "used", error_description: "receipt already used" } }
@@ -622,14 +636,17 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
       }
       // Re-enrolling the same passkey refreshes its key; a credential id of ANOTHER subject is never
       // touched (it would hand that subject's identity to whoever enrolled).
-      const up = await q(
+      // A revoked passkey comes back only with a new key (the old private key, wherever it is, stays out).
+      const up = await q<{ revoked: boolean }>(
         `INSERT INTO credentials (id, subject, public_key, counter, transports, device_name, aaguid) VALUES ($1,$2,$3,$4,$5,$6,$7)
-         ON CONFLICT (id) DO UPDATE SET public_key = EXCLUDED.public_key, counter = EXCLUDED.counter, aaguid = EXCLUDED.aaguid
+         ON CONFLICT (id) DO UPDATE SET public_key = EXCLUDED.public_key, counter = EXCLUDED.counter, aaguid = EXCLUDED.aaguid,
+           revoked_at = CASE WHEN credentials.public_key = EXCLUDED.public_key THEN credentials.revoked_at ELSE NULL END
           WHERE credentials.subject = EXCLUDED.subject
-         RETURNING id`,
+         RETURNING revoked_at IS NOT NULL AS revoked`,
         [cred.id, subject, Buffer.from(cred.publicKey), cred.counter, JSON.stringify(cred.transports ?? []), name, aaguid],
       )
       if (!up.rows[0]) return false
+      if (up.rows[0].revoked) return "revoked" as const
       await q("INSERT INTO devices (id, token_hash, subject, credential_id, name) VALUES ($1,$2,$3,$4,$5)", [deviceId, sha256hex(token), subject, cred.id, name])
       await logEvent(q, null, "device_enrolled", { device_id: deviceId, credential_id: cred.id, name })
       await retireExtraDevices(q, subject)
@@ -640,6 +657,7 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
       if (isNew) await emitter.person(q, "person.created", subject)
       return true
     })
+    if (enrolled === "revoked") return c.json({ error: "passkey_revoked", error_description: "this passkey was revoked; delete it from your password manager and create a new one" }, 409)
     if (enrolled && typeof enrolled === "object") return refuseSignup(c, enrolled)
     if (enrolled === false) {
       await logEvent(db.query, null, "credential_conflict", { credential_id: cred.id, subject_sha256: sha256hex(subject) })
@@ -663,8 +681,8 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
     const t = await db.query<{ challenge: string }>("DELETE FROM enroll_tickets WHERE id = $1 AND kind = 'login' AND expires_at > now() RETURNING challenge", [String(body.ticket ?? "")])
     if (!t.rows[0]) return c.json({ error: "invalid_ticket", error_description: "login expired; try again" }, 400)
     const response = body.response as AuthenticationResponseJSON
-    const cred = (await db.query<{ id: string; subject: string; public_key: Buffer; counter: string; transports: string[] | null }>("SELECT * FROM credentials WHERE id = $1", [response?.id])).rows[0]
-    if (!cred) return c.json({ error: "unknown_credential", error_description: "passkey not enrolled in Aval; enroll the device" }, 401)
+    const cred = (await db.query<{ id: string; subject: string; public_key: Buffer; counter: string; transports: string[] | null }>("SELECT * FROM credentials WHERE id = $1 AND revoked_at IS NULL", [response?.id])).rows[0]
+    if (!cred) return c.json({ error: "unknown_credential", error_description: "passkey not enrolled in Aval (or revoked); enroll the device" }, 401)
     if (!subjectAllowed(cred.subject)) return c.json({ error: "subject_not_allowed", error_description: "this account can no longer approve on this instance" }, 403)
     let v
     try {
@@ -683,12 +701,17 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
     const token = `avd_${randomToken(32)}`
     const deviceId = `dev_${randomToken(9)}`
     const name = String(body.device_name ?? "").slice(0, 80) || "browser"
-    await db.tx(async (q) => {
-      await q("UPDATE credentials SET counter = $2, last_used_at = now() WHERE id = $1", [cred.id, v.authenticationInfo.newCounter])
+    const created = await db.tx(async (q) => {
+      // The row lock serializes this with a revocation or an account deletion: no device for a passkey
+      // that is gone by now.
+      const live = await q("UPDATE credentials SET counter = $2, last_used_at = now() WHERE id = $1 AND subject = $3 AND revoked_at IS NULL RETURNING id", [cred.id, v.authenticationInfo.newCounter, cred.subject])
+      if (!live.rows[0]) return false
       await q("INSERT INTO devices (id, token_hash, subject, credential_id, name) VALUES ($1,$2,$3,$4,$5)", [deviceId, sha256hex(token), cred.subject, cred.id, name])
       await logEvent(q, null, "device_login", { device_id: deviceId, credential_id: cred.id, name })
       await retireExtraDevices(q, cred.subject)
+      return true
     })
+    if (!created) return c.json({ error: "unknown_credential", error_description: "passkey not enrolled in Aval (or revoked); enroll the device" }, 401)
     return c.json({ device_token: token, device_id: deviceId, credential_id: cred.id })
   })
 
@@ -702,7 +725,7 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
       throw err
     }
     const name = String(body.name ?? "").trim().slice(0, 60) || "Watch"
-    const source = clientAddress(c, cfg.clientIpHeader)
+    const source = siteBucket(clientAddress(c, cfg.clientIpHeader))
     await purgeExpired(db.query)
     const active = await db.query<{ n: string | number; mine: string | number }>("SELECT count(*) AS n, count(*) FILTER (WHERE source = $1) AS mine FROM watch_enrollments", [source])
     if (Number(active.rows[0]?.mine ?? 0) >= WATCH_ENROLL_PER_SOURCE || Number(active.rows[0]?.n ?? 0) >= WATCH_ENROLL_MAX) {
@@ -801,7 +824,7 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
     const e = await enrollmentByCode(code)
     if (!e) return noEnrollment(c)
     if (!assertion?.response?.signature || assertion.id !== dev.credential_id) return c.json({ error: "unknown_credential", error_description: "sign with the passkey of this device" }, 401)
-    const cred = (await db.query<{ id: string; public_key: Buffer; counter: string; transports: string[] | null }>("SELECT * FROM credentials WHERE id = $1 AND subject = $2", [assertion.id, dev.subject])).rows[0]
+    const cred = (await db.query<{ id: string; public_key: Buffer; counter: string; transports: string[] | null }>("SELECT * FROM credentials WHERE id = $1 AND subject = $2 AND revoked_at IS NULL", [assertion.id, dev.subject])).rows[0]
     if (!cred) return c.json({ error: "unknown_credential", error_description: "passkey not enrolled" }, 401)
     const pk = publicKeySha256(e.public_key)
     let v
@@ -827,22 +850,29 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
       code,
       public_key_sha256: pk,
     }
-    const ok = await db.tx(async (q) => {
-      const claimed = await q(
-        `UPDATE watch_enrollments SET device_id = $2, expires_at = now() + interval '${WATCH_ENROLL_TTL_MIN} minutes'
-          WHERE ticket = $1 AND device_id IS NULL AND expires_at > now() RETURNING ticket`,
-        [e.ticket, deviceId],
-      )
-      if (!claimed.rows[0]) return false
-      await q("UPDATE credentials SET counter = $2, last_used_at = now() WHERE id = $1", [cred.id, v.authenticationInfo.newCounter])
-      // Placeholder token hash (nobody knows the token): the real one is issued on the watch's signed poll.
-      await q(
-        "INSERT INTO devices (id, token_hash, subject, credential_id, name, kind, public_key, enrolled_by, enrollment_proof) VALUES ($1,$2,$3,$4,$5,'watch',$6,$7,$8)",
-        [deviceId, sha256hex(randomToken(32)), dev.subject, cred.id, e.name, e.public_key, dev.id, JSON.stringify(proof)],
-      )
-      await logEvent(q, null, "watch_enrolled", { device_id: deviceId, enrolled_by: dev.id, credential_id: cred.id, name: e.name, public_key_sha256: pk })
-      return true
-    })
+    let ok
+    try {
+      ok = await db.tx(async (q) => {
+        const claimed = await q(
+          `UPDATE watch_enrollments SET device_id = $2, expires_at = now() + interval '${WATCH_ENROLL_TTL_MIN} minutes'
+            WHERE ticket = $1 AND device_id IS NULL AND expires_at > now() RETURNING ticket`,
+          [e.ticket, deviceId],
+        )
+        if (!claimed.rows[0]) return false
+        const live = await q("UPDATE credentials SET counter = $2, last_used_at = now() WHERE id = $1 AND subject = $3 AND revoked_at IS NULL RETURNING id", [cred.id, v.authenticationInfo.newCounter, dev.subject])
+        if (!live.rows[0]) throw new CredentialGone()
+        // Placeholder token hash (nobody knows the token): the real one is issued on the watch's signed poll.
+        await q(
+          "INSERT INTO devices (id, token_hash, subject, credential_id, name, kind, public_key, enrolled_by, enrollment_proof) VALUES ($1,$2,$3,$4,$5,'watch',$6,$7,$8)",
+          [deviceId, sha256hex(randomToken(32)), dev.subject, cred.id, e.name, e.public_key, dev.id, JSON.stringify(proof)],
+        )
+        await logEvent(q, null, "watch_enrolled", { device_id: deviceId, enrolled_by: dev.id, credential_id: cred.id, name: e.name, public_key_sha256: pk })
+        return true
+      })
+    } catch (err) {
+      if (err instanceof CredentialGone) return c.json({ error: "unknown_credential", error_description: "passkey not enrolled" }, 401)
+      throw err
+    }
     if (!ok) return noEnrollment(c)
     return c.json({ device_id: deviceId, name: e.name })
   })
@@ -871,14 +901,49 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
     })
   })
 
+  /**
+   * Revoking a device. A lost or stolen one can also take along (body flags):
+   * `revoke_passkey`: its signing passkey (it no longer signs in, approves, pairs a watch or deletes
+   * the account, wherever it is synced), with every passkey device that uses it (watches keep their
+   * own key and stay, the owner revokes them apart). Enrolling again needs the identity provider.
+   * `revoke_agent_keys`: the agent keys created on the revoked device(s), as if revoked one by one.
+   */
   app.post("/api/devices/:id/revoke", async (c) => {
     const id = c.req.param("id")
-    const r = await db.query("UPDATE devices SET revoked_at = now() WHERE id = $1 AND subject = $2 AND revoked_at IS NULL RETURNING id", [id, c.get("device").subject])
-    if (!r.rows[0]) return c.json({ error: "not_found" }, 404)
-    await db.query("DELETE FROM push_subscriptions WHERE device_id = $1", [id])
-    await db.query("DELETE FROM apns_tokens WHERE device_id = $1", [id])
-    await logEvent(db.query, null, "device_revoked", { device_id: id, by: c.get("device").id })
-    return c.json({ ok: true })
+    const me = c.get("device")
+    const body = await readBody(c)
+    const out = await db.tx(async (q) => {
+      const r = await q<{ id: string; kind: string; credential_id: string }>(
+        "UPDATE devices SET revoked_at = now() WHERE id = $1 AND subject = $2 AND revoked_at IS NULL RETURNING id, kind, credential_id",
+        [id, me.subject],
+      )
+      const dev = r.rows[0]
+      if (!dev) return null
+      const gone = [dev.id]
+      let passkey: string | null = null
+      if (body.revoke_passkey === true && dev.kind !== "watch") {
+        const k = await q<{ id: string }>("UPDATE credentials SET revoked_at = now() WHERE id = $1 AND subject = $2 AND revoked_at IS NULL RETURNING id", [dev.credential_id, me.subject])
+        passkey = k.rows[0]?.id ?? null
+        const others = await q<{ id: string }>(
+          "UPDATE devices SET revoked_at = now() WHERE credential_id = $1 AND subject = $2 AND kind <> 'watch' AND revoked_at IS NULL RETURNING id",
+          [dev.credential_id, me.subject],
+        )
+        gone.push(...others.rows.map((o) => o.id))
+      }
+      await q("DELETE FROM push_subscriptions WHERE device_id = ANY($1)", [gone])
+      await q("DELETE FROM apns_tokens WHERE device_id = ANY($1)", [gone])
+      let keys: string[] = []
+      if (body.revoke_agent_keys === true) {
+        const k = await q<{ id: string }>("SELECT id FROM agent_credentials WHERE owner_subject = $1 AND created_by_device = ANY($2) AND revoked_at IS NULL", [me.subject, gone])
+        keys = k.rows.map((x) => x.id)
+        for (const key of keys) await revokeAgentKey(q, me.subject, key, me.id)
+      }
+      await logEvent(q, null, "device_revoked", { device_id: id, by: me.id, ...(passkey ? { passkey_revoked: passkey, devices_revoked: gone.slice(1) } : {}), ...(keys.length ? { agent_keys_revoked: keys } : {}) })
+      return { devices: gone, passkey_revoked: !!passkey, agent_keys_revoked: keys.length }
+    })
+    if (!out) return c.json({ error: "not_found" }, 404)
+    push.kick() // cancellations of the revoked keys' requests
+    return c.json({ ok: true, ...out })
   })
 
   // "Open on iPhone": push to the subject's passkey devices (APNs + Web Push) pointing at the decision.
@@ -1030,12 +1095,12 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
       return c.json(await applyBatch(c, batchItems, validated, sigHash, "watch", `watch:${dev.id}`, proof))
     }
     const webauthn = assertion!
-    const credRow = await db.query<{ id: string; subject: string; public_key: Buffer; counter: string; transports: string[] | null }>(
+    const credRow = await db.query<{ id: string; subject: string; public_key: Buffer; counter: string; transports: string[] | null; revoked_at: Date | null }>(
       "SELECT * FROM credentials WHERE id = $1",
       [webauthn.id],
     )
     const cred = credRow.rows[0]
-    if (!cred || cred.subject !== dev.subject) {
+    if (!cred || cred.subject !== dev.subject || cred.revoked_at) {
       console.error(`batch refused: unknown_credential ${webauthn.id} items=${ids.join(",")}`)
       return c.json({ error: "unknown_credential", error_description: "passkey not enrolled" }, 401)
     }
@@ -1070,9 +1135,16 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
     }
 
     const newCounter = verified.authenticationInfo.newCounter
-    return c.json(await applyBatch(c, batchItems, validated, sigHash, "passkey", cred.id, webauthn, async (q) => {
-      await q("UPDATE credentials SET counter = $2, last_used_at = now() WHERE id = $1", [cred.id, newCounter])
-    }))
+    try {
+      return c.json(await applyBatch(c, batchItems, validated, sigHash, "passkey", cred.id, webauthn, async (q) => {
+        // Revoked (or deleted) since the read above: the whole batch rolls back.
+        const live = await q("UPDATE credentials SET counter = $2, last_used_at = now() WHERE id = $1 AND subject = $3 AND revoked_at IS NULL RETURNING id", [cred.id, newCounter, dev.subject])
+        if (!live.rows[0]) throw new CredentialGone()
+      }))
+    } catch (err) {
+      if (err instanceof CredentialGone) return c.json({ error: "unknown_credential", error_description: "passkey not enrolled" }, 401)
+      throw err
+    }
   })
 
   /** Applies a verified batch (passkey or watch) in one transaction and records it with its proof. */
@@ -1196,12 +1268,21 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
   const maxKeys = cfg.maxKeysPerPerson ?? MAX_AGENT_KEYS
 
   app.get("/api/agent-keys", async (c) => {
-    const r = await db.query<{ id: string; name: string; created_at: Date; last_used_at: Date | null }>(
-      "SELECT id, name, created_at, last_used_at FROM agent_credentials WHERE owner_subject = $1 AND revoked_at IS NULL ORDER BY created_at",
+    const r = await db.query<{ id: string; name: string; created_at: Date; last_used_at: Date | null; device_id: string | null; device_name: string | null; device_revoked: boolean | null }>(
+      `SELECT a.id, a.name, a.created_at, a.last_used_at, a.created_by_device AS device_id, d.name AS device_name, d.revoked_at IS NOT NULL AS device_revoked
+         FROM agent_credentials a LEFT JOIN devices d ON d.id = a.created_by_device
+        WHERE a.owner_subject = $1 AND a.revoked_at IS NULL ORDER BY a.created_at`,
       [c.get("device").subject],
     )
     return c.json({
-      keys: r.rows.map((k) => ({ id: k.id, name: k.name, created_at: k.created_at.toISOString(), last_used_at: k.last_used_at?.toISOString() ?? null })),
+      keys: r.rows.map((k) => ({
+        id: k.id,
+        name: k.name,
+        created_at: k.created_at.toISOString(),
+        last_used_at: k.last_used_at?.toISOString() ?? null,
+        // the device it was created on (to tell which keys a lost device made)
+        created_by: k.device_id ? { device_id: k.device_id, name: k.device_name, revoked: !!k.device_revoked } : null,
+      })),
       ...agentUrls(),
     })
   })
@@ -1224,8 +1305,8 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
       if (n.rows[0]?.taken) return "taken" as const
       if (Number(n.rows[0]?.n ?? 0) >= maxKeys) return "full" as const
       const r = await q<{ created_at: Date }>(
-        "INSERT INTO agent_credentials (id, owner_subject, name, secret_sha256) VALUES ($1,$2,$3,$4) RETURNING created_at",
-        [id, dev.subject, name, sha256hex(secret)],
+        "INSERT INTO agent_credentials (id, owner_subject, name, secret_sha256, created_by_device) VALUES ($1,$2,$3,$4,$5) RETURNING created_at",
+        [id, dev.subject, name, sha256hex(secret), dev.id],
       )
       await logEvent(q, null, "agent_key_created", { key_id: id, name, device_id: dev.id })
       return r.rows[0]!.created_at
@@ -1235,18 +1316,39 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
     return c.json({ id, name, secret, created_at: created.toISOString(), ...agentUrls() }, 201)
   })
 
+  /**
+   * Revokes one agent key in the caller's transaction. Everything the key could still get ends with it:
+   * its standing approvals, its open requests (cancelled, so nobody approves them for a key that is
+   * cut off) and the receipts of its decided requests (expired, so a resource server no longer
+   * redeems them). Callbacks to it stop being delivered. Returns false when there was no live key.
+   */
+  async function revokeAgentKey(q: Db["query"], subject: string, id: string, byDevice: string): Promise<boolean> {
+    const k = await q("UPDATE agent_credentials SET revoked_at = now() WHERE id = $1 AND owner_subject = $2 AND revoked_at IS NULL RETURNING id", [id, subject])
+    if (!k.rows[0]) return false
+    // its standing approvals end with it (a new key, even with the same name, starts fresh)
+    const st = await q("UPDATE standing_approvals SET revoked_at = now() WHERE credential_id = $1 AND owner_subject = $2 AND revoked_at IS NULL", [id, subject])
+    const cancelled = await q<DecisionRow>(
+      "UPDATE decisions SET state = 'cancelled', rev = nextval('rev_seq') WHERE credential_id = $1 AND owner_subject = $2 AND state = ANY($3) RETURNING *",
+      [id, subject, OPEN],
+    )
+    for (const row of cancelled.rows) {
+      await logEvent(q, row.id, "cancelled", { by: "agent_key_revoked", key_id: id })
+      await emitter.decision(q, "decision.cancelled", row)
+    }
+    const grants = await q(
+      "UPDATE grants SET exp = now() WHERE exp > now() AND decision_id IN (SELECT id FROM decisions WHERE credential_id = $1 AND owner_subject = $2)",
+      [id, subject],
+    )
+    await logEvent(q, null, "agent_key_revoked", { key_id: id, device_id: byDevice, standing_revoked: st.rowCount, requests_cancelled: cancelled.rows.length, receipts_expired: grants.rowCount })
+    return true
+  }
+
   app.post("/api/agent-keys/:id/revoke", async (c) => {
     const dev = c.get("device")
     const id = c.req.param("id")
-    const r = await db.tx(async (q) => {
-      const k = await q("UPDATE agent_credentials SET revoked_at = now() WHERE id = $1 AND owner_subject = $2 AND revoked_at IS NULL RETURNING id", [id, dev.subject])
-      if (!k.rows[0]) return null
-      // its standing approvals end with it (a new key, even with the same name, starts fresh)
-      const st = await q("UPDATE standing_approvals SET revoked_at = now() WHERE credential_id = $1 AND owner_subject = $2 AND revoked_at IS NULL", [id, dev.subject])
-      await logEvent(q, null, "agent_key_revoked", { key_id: id, device_id: dev.id, standing_revoked: st.rowCount })
-      return k.rows[0]
-    })
+    const r = await db.tx((q) => revokeAgentKey(q, dev.subject, id, dev.id))
     if (!r) return c.json({ error: "not_found" }, 404)
+    push.kick()
     return c.json({ ok: true })
   })
 
@@ -1272,7 +1374,7 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
     if (!t.rows[0]) return c.json({ error: "invalid_ticket", error_description: "confirmation expired; try again" }, 400)
     const assertion = body.webauthn as AuthenticationResponseJSON | undefined
     const cred = assertion?.id
-      ? (await db.query<{ id: string; public_key: Buffer; counter: string; transports: string[] | null }>("SELECT * FROM credentials WHERE id = $1 AND subject = $2", [assertion.id, dev.subject])).rows[0]
+      ? (await db.query<{ id: string; public_key: Buffer; counter: string; transports: string[] | null }>("SELECT * FROM credentials WHERE id = $1 AND subject = $2 AND revoked_at IS NULL", [assertion.id, dev.subject])).rows[0]
       : undefined
     if (!cred) return c.json({ error: "unknown_credential", error_description: "confirm with a passkey of this account" }, 401)
     let v

@@ -58,6 +58,15 @@ export function addressBucket(raw: string): string {
 }
 
 /**
+ * A wider bucket for caps on live state an anonymous caller can hold: an IPv6 client counts as its /48
+ * (a single site usually gets a /48, so it cannot spread over 65536 /64s); IPv4 stays per address.
+ */
+export function siteBucket(bucket: string): string {
+  const m = /^([0-9a-f]+):([0-9a-f]+):([0-9a-f]+):[0-9a-f]+::\/64$/.exec(bucket)
+  return m ? `${m[1]}:${m[2]}:${m[3]}::/48` : bucket
+}
+
+/**
  * Fixed-window counter per key, in memory (one process). Windows are aligned to `windowMs`: when one
  * ends, its whole map is dropped at once (no per-hit scan). At most `maxKeys` keys per window; beyond
  * that the oldest half of the window's keys is forgotten (memory stays bounded under a flood of new keys).

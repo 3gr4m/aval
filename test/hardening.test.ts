@@ -10,7 +10,7 @@ import { b64url, fromB64url } from "../src/core/b64.js"
 import { createApp, type AppConfig } from "../src/server/app.js"
 import { migrate } from "../src/server/db.js"
 import { IdentityError, oidcVerifier } from "../src/server/identity.js"
-import { RateLimiter } from "../src/server/limits.js"
+import { RateLimiter, siteBucket } from "../src/server/limits.js"
 import { Policy } from "../src/server/policy.js"
 import { summarize } from "../src/server/push.js"
 import { receiptSigner } from "../src/server/receipts.js"
@@ -180,6 +180,21 @@ describe("routes anyone can call", () => {
     // expired ones free the address again
     await db.query("UPDATE watch_enrollments SET expires_at = now() - interval '1 second' WHERE source = '192.0.2.1'")
     expect((await start("192.0.2.1")).status).toBe(200)
+  })
+
+  it("an IPv6 client counts as its /48 for live watch enrollments, and the overall cap is far above one party (F-25572f0a05)", async () => {
+    expect(siteBucket("2001:db8:1:2::/64")).toBe("2001:db8:1::/48")
+    expect(siteBucket("198.51.100.7")).toBe("198.51.100.7")
+    expect(siteBucket("unknown")).toBe("unknown")
+    const app = appWith({ clientIpHeader: "x-real-ip", openRateLimit: 100_000 })
+    const start = (ip: string) => call(app, "POST", "/api/watch/enroll/start", { body: { public_key: watchKey() }, ip })
+    // three /64s of one site fill its share; a fourth /64 of the same /48 does not get more
+    for (let i = 0; i < 3; i++) expect((await start(`2001:db8:77:${i}::1`)).status).toBe(200)
+    expect((await start("2001:db8:77:99::1")).status).toBe(429)
+    expect((await start("2001:db8:78:0::1")).status).toBe(200)
+    // a few hundred addresses (what the old overall cap of 200 took) leave room for everyone else
+    for (let i = 0; i < 250; i++) await start(`2001:db8:${(0x1000 + i).toString(16)}::1`)
+    expect((await start("203.0.113.77")).status).toBe(200)
   })
 })
 
