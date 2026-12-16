@@ -67,15 +67,20 @@ async function world(oidc: Partial<OidcConfig>, cfg: Partial<AppConfig> = {}) {
     const res = await app.request(path, { method: "POST", headers: { host: RP, "content-type": "application/json" }, body: JSON.stringify(body) })
     return { status: res.status, body: (await res.json()) as Record<string, any> }
   }
+  /** The PWA's sign-in: a server nonce ticket, then the id_token minted by the provider with that nonce. */
+  const signin = async (sub: string, claims: Record<string, unknown> = {}, extra: Record<string, unknown> = {}) => {
+    const s = (await post("/api/signin/start", {})).body
+    return post("/api/enroll/options", { id_token: await idToken(sub, { ...claims, nonce: s.nonce }), ticket: s.ticket, ...extra })
+  }
   const count = async (table: string) => Number((await db.query(`SELECT count(*)::int AS n FROM ${table}`)).rows[0]?.n)
-  return { app, post, count }
+  return { app, db, post, signin, count }
 }
 
 describe("verified e-mail at sign-in", () => {
   it("required: an unverified (or silent) id_token is refused with email_not_verified, and nothing is created", async () => {
     const w = await world({ requireVerifiedEmail: true })
     for (const claims of [{ email_verified: false }, { email_verified: "false" }, {}]) {
-      const r = await w.post("/api/enroll/options", { id_token: await idToken("carol", claims), nonce: "n" })
+      const r = await w.signin("carol", claims)
       expect(r.status, JSON.stringify(r.body)).toBe(403)
       expect(r.body.error).toBe("email_not_verified")
       expect(r.body.error_description).toMatch(/confirm your e-mail/)
@@ -85,7 +90,7 @@ describe("verified e-mail at sign-in", () => {
 
   it("required: a verified e-mail is accepted and the person enrolls", async () => {
     const w = await world({ requireVerifiedEmail: true })
-    const o = await w.post("/api/enroll/options", { id_token: await idToken("carol", { email_verified: true }), nonce: "n" })
+    const o = await w.signin("carol", { email_verified: true })
     expect(o.status, JSON.stringify(o.body)).toBe(200)
     const authn = new SoftAuthenticator(RP, ORIGIN)
     const v = await w.post("/api/enroll/verify", { ticket: o.body.ticket, response: authn.create(o.body.options.challenge), device_name: "test" })
@@ -114,7 +119,7 @@ describe("verified e-mail at sign-in", () => {
   it("not required: an unverified e-mail signs in, and userinfo is never called", async () => {
     const w = await world({ requireVerifiedEmail: false })
     const before = userinfoCalls
-    const r = await w.post("/api/enroll/options", { id_token: await idToken("carol", { email_verified: false }), nonce: "n", access_token: "at:carol:false" })
+    const r = await w.signin("carol", { email_verified: false }, { access_token: "at:carol:false" })
     expect(r.status, JSON.stringify(r.body)).toBe(200)
     expect(userinfoCalls).toBe(before)
   })
@@ -129,6 +134,51 @@ describe("verified e-mail at sign-in", () => {
     expect(requireVerifiedEmail(" TRUE ", false)).toBe(true)
     expect(requireVerifiedEmail("1", false)).toBe(true)
     expect(() => requireVerifiedEmail("yes", false)).toThrow(/true or false/)
+  })
+})
+
+describe("OIDC nonce issued by the server (F-4dab902a98)", () => {
+  it("a nonce the browser picks is not enough: without the server's ticket the id_token is refused", async () => {
+    const w = await world({})
+    const r = await w.post("/api/enroll/options", { id_token: await idToken("carol"), nonce: "n" })
+    expect(r.status, JSON.stringify(r.body)).toBe(401)
+    expect(r.body.error_description).toMatch(/sign in again/)
+    expect(await w.count("enroll_tickets")).toBe(0)
+  })
+
+  it("the id_token must carry the nonce of THIS ticket", async () => {
+    const w = await world({})
+    const mine = (await w.post("/api/signin/start", {})).body
+    const other = (await w.post("/api/signin/start", {})).body
+    expect(mine.nonce).not.toBe(other.nonce)
+    // A token minted for another sign-in (another nonce) does not open this ticket.
+    const r = await w.post("/api/enroll/options", { id_token: await idToken("carol", { nonce: other.nonce }), ticket: mine.ticket })
+    expect(r.status, JSON.stringify(r.body)).toBe(401)
+    expect(r.body.error_description).toMatch(/nonce/)
+  })
+
+  it("a ticket is single use: the same id_token cannot be replayed", async () => {
+    const w = await world({})
+    const s = (await w.post("/api/signin/start", {})).body
+    const token = await idToken("carol", { nonce: s.nonce })
+    const first = await w.post("/api/enroll/options", { id_token: token, ticket: s.ticket })
+    expect(first.status, JSON.stringify(first.body)).toBe(200)
+    const again = await w.post("/api/enroll/options", { id_token: token, ticket: s.ticket })
+    expect(again.status, JSON.stringify(again.body)).toBe(401)
+    expect(again.body.error_description).toMatch(/already used|expired/)
+    // A failed attempt also burns the ticket.
+    const t2 = (await w.post("/api/signin/start", {})).body
+    expect((await w.post("/api/enroll/options", { id_token: "garbage", ticket: t2.ticket })).status).toBe(401)
+    expect((await w.post("/api/enroll/options", { id_token: await idToken("carol", { nonce: t2.nonce }), ticket: t2.ticket })).status).toBe(401)
+  })
+
+  it("an expired ticket is refused, and a ticket of another kind does not count", async () => {
+    const w = await world({})
+    const s = (await w.post("/api/signin/start", {})).body
+    await w.db.query("UPDATE enroll_tickets SET expires_at = now() - interval '1 second' WHERE id = $1", [s.ticket])
+    expect((await w.post("/api/enroll/options", { id_token: await idToken("carol", { nonce: s.nonce }), ticket: s.ticket })).status).toBe(401)
+    const lo = (await w.post("/api/login/options", {})).body
+    expect((await w.post("/api/enroll/options", { id_token: await idToken("carol", { nonce: lo.options.challenge }), ticket: lo.ticket })).status).toBe(401)
   })
 })
 

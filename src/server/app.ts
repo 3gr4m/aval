@@ -247,8 +247,11 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
   // those that consume them a wider one (a pairing watch polls until approved).
   const openLimiter = new RateLimiter(cfg.openRateLimit ?? DEFAULT_OPEN_RATE_LIMIT)
   const verifyLimiter = new RateLimiter(4 * (cfg.openRateLimit ?? DEFAULT_OPEN_RATE_LIMIT))
+  // The OIDC nonce ticket precedes /api/enroll/options in every sign-in: its own budget, so a sign-in
+  // does not count twice against the open limit.
+  const signinLimiter = new RateLimiter(cfg.openRateLimit ?? DEFAULT_OPEN_RATE_LIMIT)
   for (const [path, limiter] of [
-    ["/api/login/options", openLimiter], ["/api/enroll/options", openLimiter], ["/api/watch/enroll/start", openLimiter],
+    ["/api/signin/start", signinLimiter], ["/api/login/options", openLimiter], ["/api/enroll/options", openLimiter], ["/api/watch/enroll/start", openLimiter],
     ["/api/login/verify", verifyLimiter], ["/api/enroll/verify", verifyLimiter], ["/api/watch/enroll/poll", verifyLimiter],
   ] as const) {
     app.use(path, async (c, next) => {
@@ -522,11 +525,31 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
     return c.json({ error: r.error, error_description: r.description }, r.status)
   }
 
+  // OIDC nonce (Core 3.1.2.1 and 15.5.2), generated and kept by the server: the PWA asks for one
+  // before going to the provider, sends it in the authorization request and, back with the id_token,
+  // hands in the ticket. The ticket is single use and short lived, so an id_token is accepted only
+  // once and only for a sign-in this server started (a nonce chosen by the browser would let a token
+  // minted for another sign-in be replayed with the nonce it carries).
+  app.post("/api/signin/start", async (c) => {
+    const ticket = randomToken(18)
+    const nonce = randomToken(24)
+    await purgeExpired(db.query)
+    await db.query("INSERT INTO enroll_tickets (id, kind, subject, challenge, expires_at) VALUES ($1, 'oidc', '', $2, now() + interval '10 minutes')", [ticket, nonce])
+    return c.json({ ticket, nonce })
+  })
+
   app.post("/api/enroll/options", async (c) => {
     const body = await readBody(c)
     let who
     try {
-      who = await identity.verify(String(body.id_token ?? ""), typeof body.nonce === "string" ? body.nonce : "", typeof body.access_token === "string" ? body.access_token : undefined)
+      // Consumed before the token is even looked at: a ticket serves one attempt, right or wrong.
+      const t = await db.query<{ challenge: string }>(
+        "DELETE FROM enroll_tickets WHERE id = $1 AND kind = 'oidc' AND expires_at > now() RETURNING challenge",
+        [String(body.ticket ?? "")],
+      )
+      const nonce = t.rows[0]?.challenge
+      if (!nonce) throw new IdentityError("sign-in expired or was already used; sign in again")
+      who = await identity.verify(String(body.id_token ?? ""), nonce, typeof body.access_token === "string" ? body.access_token : undefined)
     } catch (err) {
       // Before any ticket: no person and no device exist for this sign-in.
       if (err instanceof EmailNotVerifiedError) return c.json({ error: "email_not_verified", error_description: err.message }, 403)
@@ -721,7 +744,7 @@ export function createApp(deps: Deps): Hono<{ Variables: Vars }> {
   })
 
   app.use("/api/*", async (c, next) => {
-    const open = ["/api/config", "/api/enroll/options", "/api/enroll/verify", "/api/login/options", "/api/login/verify", "/api/watch/enroll/start", "/api/watch/enroll/poll"]
+    const open = ["/api/config", "/api/signin/start", "/api/enroll/options", "/api/enroll/verify", "/api/login/options", "/api/login/verify", "/api/watch/enroll/start", "/api/watch/enroll/poll"]
     if (open.includes(relPath(c))) return next()
     const auth = c.req.header("authorization") ?? ""
     const token = auth.startsWith("Bearer ") ? auth.slice(7).trim() : ""

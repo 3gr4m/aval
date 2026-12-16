@@ -53,7 +53,7 @@ async function call(app: App, method: string, path: string, opts: { body?: unkno
 }
 
 async function enroll(app: App, sub: string, authn = new SoftAuthenticator(RP, ORIGIN)): Promise<Person> {
-  const o = await call(app, "POST", "/api/enroll/options", { body: { id_token: `id:${sub}`, nonce: "n" } })
+  const o = await call(app, "POST", "/api/enroll/options", { body: { id_token: `id:${sub}`, ticket: (await call(app, "POST", "/api/signin/start", { body: {} })).body.ticket } })
   expect(o.status, JSON.stringify(o.body)).toBe(200)
   const v = await call(app, "POST", "/api/enroll/verify", { body: { ticket: o.body.ticket, response: authn.create(o.body.options.challenge), device_name: sub } })
   expect(v.status, JSON.stringify(v.body)).toBe(200)

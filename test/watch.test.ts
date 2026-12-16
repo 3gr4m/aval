@@ -112,7 +112,7 @@ beforeAll(async () => {
     push: { kick() {}, notifyFailed: async () => 0, sendToDevice: async (deviceId, p) => { pushes.push({ deviceId, url: p.url, body: p.body }); return 1 }, allowedEndpoint: () => true },
     pollMs: 50,
   })
-  const o = await call("POST", "/api/enroll/options", { body: { id_token: "ok" } })
+  const o = await call("POST", "/api/enroll/options", { body: { id_token: "ok", ticket: (await call("POST", "/api/signin/start", { body: {} })).body.ticket } })
   const v = await call("POST", "/api/enroll/verify", { body: { ticket: o.body.ticket, response: authn.create(o.body.options.challenge), device_name: "iPhone" } })
   phoneToken = v.body.device_token
   phoneId = v.body.device_id
